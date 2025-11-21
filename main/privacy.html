@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Login - Dark/Light Mode</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+    
+    body.light-mode {
+        background-color:rgb(248, 249, 250);
+        color: #000;
+    }
+    body.dark-mode {
+        background-color:rgb(18, 18, 18);
+        color: #fff;
+    }
+ 
+    body.dark-mode .login-box {
+        background: rgba(30,30,30,0.9);
+    }
+    .tab-btn {
+        cursor: pointer;
+        padding: 10px;
+        border-bottom: 2px solid transparent;
+    }
+    .tab-btn.active {
+        border-bottom: 2px solid #0d6efd;
+        font-weight: bold;
+        color: #0d6efd;
+    }
+    /* Sidebar Styles */
+    #sidebar {
+        position: fixed;
+        left: -250px;
+        top: 0;
+        width: 250px;
+        height: 100%;
+        background: #343a40;
+        color: white;
+        padding-top: 60px;
+        transition: left 0.3s;
+        z-index: 2;
+    }
+    #sidebar a {
+        display: block;
+        padding: 10px 20px;
+        color: white;
+        text-decoration: none;
+    }
+    #sidebar a:hover {
+        background: #495057;
+    }
+    #sidebarToggle {
+        position: absolute;
+        top: 15px;
+        left: 15px;
+        font-size: 24px;
+        cursor: pointer;
+        z-index: 3;
+    }
+
+  :root{
+    --bg:#0b0f14;
+    --panel:#121822cc;
+    --muted:#0f1620;
+    --text:#e8eef6;
+    --dim:#a7b0bf;
+    --accent:#6ee7ff;
+    --accent-2:#9b8cff;
+    --danger:#ff5c86;
+    --ok:#29e07c;
+    --ring:0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent);
+    --glass: blur(10px) saturate(1.05);
+    --radius:18px;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; color:var(--text); background: radial-gradient(1200px 800px at 10% -10%, #142031 0%, #0b0f14 40%) fixed;
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+  }
+  .wrap{max-width:1100px; margin:auto; padding:32px 16px 80px}
+  .hero{
+    display:flex; align-items:center; gap:18px; margin:12px 0 20px;
+  }
+  .badge{
+    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 20%, #000) , #0e1520);
+    border:1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    padding:8px 12px; border-radius:999px; font-weight:700; font-size:12px; letter-spacing:.5px; color:var(--text);
+    box-shadow: 0 8px 30px rgba(0,0,0,.35);
+  }
+  .title{font-size:38px; font-weight:900; letter-spacing:.5px; margin:0}
+  .subtitle{color:var(--dim); margin:6px 0 0}
+
+  .grid{display:grid; gap:16px; grid-template-columns:repeat(12,1fr)}
+  .col-4{grid-column:span 4}
+  .col-6{grid-column:span 6}
+  .col-8{grid-column:span 8}
+  .col-12{grid-column:span 12}
+  @media (max-width:980px){ .col-4,.col-6,.col-8{grid-column:span 12} }
+
+  .card{
+    background: var(--panel);
+    -webkit-backdrop-filter: var(--glass);
+    backdrop-filter: var(--glass);
+    border:1px solid rgba(255,255,255,.07);
+    border-radius:var(--radius); padding:16px 16px;
+    box-shadow: 0 10px 35px rgba(0,0,0,.35);
+  }
+  .card h3{margin:6px 4px 10px; font-size:18px}
+  .muted{color:var(--dim); font-size:14px}
+
+  .tldr{display:flex; flex-direction:column; gap:10px}
+  .tldr .pill{
+    display:flex; align-items:center; gap:10px;
+    padding:10px 12px; border-radius:14px; background:#0c1420; border:1px solid rgba(255,255,255,.06);
+  }
+  .pill i{font-style:normal; font-weight:800; color:var(--accent)}
+
+  .chips{display:flex; gap:8px; flex-wrap:wrap}
+  .chip{
+    padding:8px 10px; border-radius:999px; font-size:12px;
+    background:#0d131d; border:1px dashed #2a3952; color:#bcd0ea;
+  }
+  .chip.danger{border-color: #61263a; color:#ffcbd9; background:#190b12}
+
+  .toggle{
+    display:flex; align-items:center; justify-content:space-between; gap:14px; padding:12px; border-radius:14px;
+    background:#0c1420; border:1px solid rgba(255,255,255,.06); margin:8px 0;
+  }
+  .switch{ position:relative; width:52px; height:30px; }
+  .switch input{opacity:0; width:0; height:0}
+  .slider{ position:absolute; inset:0; background:#243447; border-radius:999px; cursor:pointer; transition:all .2s }
+  .slider:before{ content:""; position:absolute; width:24px; height:24px; left:3px; top:3px; background:white; border-radius:50%; transition:all .2s }
+  .switch input:checked + .slider{ background:linear-gradient(90deg, var(--accent), var(--accent-2)) }
+  .switch input:checked + .slider:before{ transform:translateX(22px) }
+
+  .timeline{position:relative; padding:12px 8px}
+  .timeline:before{
+    content:""; position:absolute; left:16px; top:6px; bottom:6px; width:2px; background:linear-gradient(#4c5d79, transparent);
+  }
+  .step{position:relative; margin-left:36px; padding:8px 0 16px}
+  .dot{
+    position:absolute; left:-29px; top:6px; width:14px; height:14px; border-radius:50%;
+    background:linear-gradient(180deg, var(--accent), var(--accent-2));
+    box-shadow: 0 0 0 4px rgba(110,231,255,.15), 0 0 18px rgba(155,140,255,.45);
+    animation: throb 2.8s ease-in-out infinite;
+  }
+  @keyframes throb{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}
+
+  .btn{
+    appearance:none; border:none; padding:10px 14px; border-radius:12px; font-weight:800; cursor:pointer;
+    background:linear-gradient(90deg, var(--accent), var(--accent-2)); color:#061018; box-shadow:0 10px 30px rgba(0,0,0,.35);
+  }
+  .btn.ghost{
+    background:transparent; color:var(--text);
+    border:1px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  }
+
+  .row-between{display:flex; align-items:center; justify-content:space-between; gap:12px}
+  .mono{font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px}
+  .foot{margin-top:14px; color:#8aa0c0; font-size:12px}
+  .score{font-weight:900}
+  .kbd{font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#0d1826; border:1px solid #22324a; border-radius:6px; padding:2px 6px}
+
+  dialog{
+    border:none; border-radius:16px; padding:0; background:#0f1622; color:var(--text);
+    box-shadow: 0 30px 60px rgba(0,0,0,.6); width:min(560px, 92vw);
+  }
+  .modal-head{padding:14px 16px; border-bottom:1px solid rgba(255,255,255,.06); font-weight:800}
+  .modal-body{padding:14px 16px}
+  .modal-actions{display:flex; justify-content:flex-end; gap:8px; padding:12px 16px; border-top:1px solid rgba(255,255,255,.06)}
+  input[type="text"], input[type="email"], textarea, select{
+    width:100%; padding:10px 12px; border-radius:12px; border:1px solid rgba(255,255,255,.1); background:#0b1118; color:var(--text);
+  }
+  textarea{min-height:110px; resize:vertical}
+  :is(button,a,input,textarea,select):focus-visible{ outline:none; box-shadow: var(--ring) }
+
+
+  strong,h3,li{
+    color:white;
+  }
+  .pill{
+    color:white;
+  }
+  </style>  
+<body class="dark-mode d-flex flex-column vh-100">
+    <div id="sidebar">
+        <a href="login.php"> Back </a>
+        <a href="about.html">About</a>
+        <a href="help.html" >Help / FAQ</a>
+        <a href="privacy.html" class="active">Privacy Policy</a>
+        <a href="contact.html" >Contact Us</a>
+    </div>
+    <div id="sidebarToggle">☰</div>
+    <div class="mt-3 text-center">
+                <button id="themeToggle" class="btn btn-sm btn-outline-primary"> ☀ Light Mode</button>
+            </div>
+        </div>
+    </div>
+
+      <div class="wrap">
+    <div class="hero">
+      <span class="badge">NO-SPY • HUMAN-READABLE • EXPORTABLE</span>
+    </div>
+    <h1 class="title">Privacy Policy</h1>
+    <p class="subtitle">Plain-English first. Legal where needed. Updated <span id="lastUpdated"></span>.</p>
+
+    <!-- TL;DR -->
+    <div class="grid" style="margin-top:20px">
+      <section class="card col-6 tldr" style="width:100%">
+        <h3>✨ TL;DR (in simple words)</h3>
+        <div class="pill"><i>🚫</i> We don’t sell your data. Ever.</div>
+        <div class="pill"><i>🧭</i> Only the minimum we need to run this app.</div>
+        <div class="pill"><i>🔧</i> You can export or delete your data anytime.</div>
+        <div class="pill"><i>🛡</i> We secure data with encryption in transit & at rest.</div>
+        <div class="row-between" style="margin-top:6px">
+          <span class="muted">Prefer legal wording?</span>
+          <button class="btn ghost" id="toggleMode">Switch to Legal View</button>
+        </div>
+      </section>
+
+      <!-- Never Collect -->
+      <section class="card col-6" style="width:100%">
+        <h3>🚫 We Never Collect</h3>
+        <div class="chips" id="neverChips">
+          <span class="chip danger">Precise GPS location</span>
+          <span class="chip danger">Microphone recordings</span>
+          <span class="chip danger">Camera feeds</span>
+          <span class="chip danger">Contacts list</span>
+          <span class="chip danger">Private messages content*</span>
+          <span class="chip danger">Biometrics</span>
+        </div>
+        <p class="muted" style="margin-top:10px">*We route messages, but do not read them. Attachments are scanned only for malware signatures.</p>
+      </section>
+    </div>
+
+    <!-- Data Lifecycle -->
+    <section class="card" style="margin-top:16px; width:100%">
+      <h3>🔄 Your Data Lifecycle (from sign-up to deletion)</h3>
+      <div class="timeline">
+        <div class="step">
+          <span class="dot"></span>
+          <strong style="color: white;">1) Collect</strong> — email, username, hashed password, settings.
+          <div class="muted">No social profile scraping, no third-party data brokers.</div>
+        </div>
+        <div class="step">
+          <span class="dot"></span>
+          <strong style="color: white;">2) Use</strong> — operate core features: posts, follows, notifications, Spotify display.
+          <div class="muted">Analytics is anonymous & aggregated.</div>
+        </div>
+        <div class="step">
+          <span class="dot"></span>
+          <strong style="color: white;">3) Store</strong> — encrypted at rest; region: <span class="kbd" id="region">eu-central</span>.
+          <div class="muted">Access is role-based; audit logs retained 90 days.</div>
+        </div>
+        <div class="step">
+          <span class="dot"></span>
+          <strong style="color: white;">4) Share</strong> — only with processors essential to run the service.
+          <div class="muted">No selling. No ads networks with device fingerprinting.</div>
+        </div>
+        <div class="step">
+          <span class="dot"></span>
+          <strong>5) Delete</strong> — one-click deletion queue, hard-delete within 30 days.
+          <div class="muted">Backups age out on a rolling 30-day cycle.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Controls -->
+    <div class="grid" style="margin-top:16px">
+      <section class="card col-8" style="width:100%">
+        <h3>🛠 Your Controls</h3>
+
+        <div class="toggle">
+          <div>
+            <div><strong>Anonymous analytics</strong></div>
+            <div class="muted">Helps us improve without tracking individuals.</div>
+          </div>
+          <label class="switch">
+            <input id="optAnalytics" type="checkbox">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle">
+          <div>
+            <div><strong>Crash reports</strong></div>
+            <div class="muted">Includes device & app version, never personal content.</div>
+          </div>
+          <label class="switch">
+            <input id="optCrashes" type="checkbox">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="toggle">
+          <div>
+            <div><strong>Personalization</strong></div>
+            <div class="muted">Shows relevant content based on your in-app actions.</div>
+          </div>
+          <label class="switch">
+            <input id="optPersonal" type="checkbox">
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="row-between" style="margin-top:8px">
+          <div class="muted">Privacy score: <span class="score" id="score">100</span>/100</div>
+          
+        </div>
+
+        <p class="foot">You can also request removal or export via <a href="#" id="openDPO">Contact DPO</a>.</p>
+      </section>
+
+      <!-- Processors -->
+      <section class="card col-4" style="width:100%">
+        <h3>🤝 Sub-processors</h3>
+        <div class="muted">We only use essential providers. Full list:</div>
+        <ul class="mono" style="margin-top:6px; padding-left:18px">
+          <li>Auth: First-party (hashed + salted)</li>
+          <li>Storage: S3-compatible (EU)</li>
+          <li>Email: Transactional provider (EU/US, SCCs)</li>
+          <li>Analytics: Self-hosted (EU)</li>
+        </ul>
+        
+        <p class="foot">We publish sub-processor changes 30 days in advance.</p>
+      </section>
+    </div>
+
+    <!-- Legal View -->
+    <section class="card" id="legalBlock" style="margin-top:16px; display:none">
+      <h3>📜 Legal Wording (Summary)</h3>
+      <p class="muted">
+        We act as a <strong>Data Controller</strong> for account data and a <strong>Data Processor</strong> for content you post to organizations you administer.
+        Lawful bases: <em>contract</em> (to provide the service), <em>legitimate interest</em> (security, product integrity),
+        and <em>consent</em> (analytics/personalization toggles above). Data subject rights: access, rectification, erasure,
+        restriction, portability, objection. You may lodge a complaint with your local authority.
+      </p>
+    </section>
+
+    <p class="foot">© <span id="year"></span> SocialFlow. All rights reserved.</p>
+  </div>
+
+  
+<script>
+  // Utilities
+  const $ = s => document.querySelector(s);
+  const persist = (k,v)=>localStorage.setItem(k, JSON.stringify(v));
+  const read = (k,f)=>{ try{return JSON.parse(localStorage.getItem(k)) ?? f} catch{ return f } };
+
+  // Dates
+  const now = new Date();
+  $('#lastUpdated').textContent = now.toLocaleDateString(undefined, {year:'numeric', month:'long', day:'numeric'});
+  $('#year').textContent = now.getFullYear();
+
+  // Region demo (editable via query ?region=us-east / eu-central)
+  const params = new URLSearchParams(location.search);
+  const region = params.get('region') || read('region','eu-central');
+  $('#region').textContent = region;
+
+  // Toggles state
+  const toggles = {
+    optAnalytics: read('optAnalytics', false),
+    optCrashes: read('optCrashes', true),
+    optPersonal: read('optPersonal', false),
+  };
+  Object.entries(toggles).forEach(([id,val])=>{
+    const el = document.getElementById(id);
+    el.checked = !!val;
+    el.addEventListener('change', ()=>{
+      persist(id, el.checked);
+      updateScore();
+    });
+  });
+
+  // Privacy score calc (simple but visible)
+  function updateScore(){
+    const analytics = $('#optAnalytics').checked ? -10 : 0;
+    const crashes   = $('#optCrashes').checked ? -5  : 0;
+    const personal  = $('#optPersonal').checked ? -15 : 0;
+    const base = 100;
+    const scr = Math.max(40, base + analytics + crashes + personal);
+    $('#score').textContent = scr;
+  }
+  updateScore();
+
+  // Mode toggle (plain vs legal)
+  $('#toggleMode').addEventListener('click', ()=>{
+    const show = $('#legalBlock').style.display === 'none';
+    $('#legalBlock').style.display = show ? 'block' : 'none';
+    $('#toggleMode').textContent = show ? 'Switch to Plain View' : 'Switch to Legal View';
+  });
+
+  
+  
+</script>
+<script>
+    // Theme Toggle
+    const toggleBtn = document.getElementById('themeToggle');
+    toggleBtn.addEventListener('click', () => {
+        document.body.classList.toggle('dark-mode');
+        document.body.classList.toggle('light-mode');
+        toggleBtn.textContent = document.body.classList.contains('dark-mode') ? '☀ Light Mode' : '🌙 Dark Mode';
+    });
+
+
+    
+
+    // Sidebar Toggle
+    const sidebar = document.getElementById('sidebar');
+    const sidebarToggle = document.getElementById('sidebarToggle');
+    sidebarToggle.addEventListener('click', () => {
+        sidebar.style.left = sidebar.style.left === '0px' ? '-250px' : '0px';
+    });
+</script>
+</body>
+</html>

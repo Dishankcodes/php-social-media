@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Login - Dark/Light Mode</title>
+<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+<style>
+    /* Accordion styles */
+body.light-mode .accordion-button {
+    background-color: #fff;
+    color: #000;
+}
+body.light-mode .accordion-body {
+    background-color: #f8f9fa;
+    color: #000;
+}
+
+body.dark-mode .accordion-button {
+    background-color: #000;
+    color: #fff;
+}
+body.dark-mode .accordion-body {
+    background-color: #121212;
+    color: #fff;
+}
+
+/* Sidebar light & dark */
+body.light-mode #sidebar {
+    background: #f8f9fa;
+    color: #000;
+}
+body.light-mode #sidebar a {
+    color: #000;
+}
+body.light-mode #sidebar a:hover {
+    background: #e0e0e0;
+    color: #000;
+}
+
+body.dark-mode #sidebar {
+    background: #000;
+    color: #fff;
+}
+body.dark-mode #sidebar a {
+    color: #fff;
+}
+body.dark-mode #sidebar a:hover {
+    background: #495057;
+}
+
+    
+    body.light-mode {
+        background-color:rgb(248, 249, 250);
+        color: #000;
+    }
+    body.dark-mode {
+        background-color:rgb(18, 18, 18);
+        color: #fff;
+    }
+ 
+    body.dark-mode .login-box {
+        background: black;
+    }
+    .tab-btn {
+        cursor: pointer;
+        padding: 10px;
+        border-bottom: 2px solid transparent;
+    }
+    .tab-btn.active {
+        border-bottom: 2px solid #0d6efd;
+        font-weight: bold;
+        color: #0d6efd;
+    }
+    /* Sidebar Styles */
+    #sidebar {
+        position: fixed;
+        left: -250px;
+        top: 0;
+        width: 250px;
+        height: 100%;
+        background:black;
+        color: white;
+        padding-top: 60px;
+        transition: left 0.3s;
+        z-index: 2;
+    }
+    #sidebar a {
+        display: block;
+        padding: 10px 20px;
+        color: white;
+        text-decoration: none;
+    }
+    #sidebar a:hover {
+        background: #495057;
+    }
+    #sidebarToggle {
+        position: absolute;
+        top: 15px;
+        left: 15px;
+        font-size: 24px;
+        cursor: pointer;
+        z-index: 3;
+    }
+
+  </style> 
+
+   <!-- Bootstrap CSS -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+
+<body class="dark-mode d-flex flex-column vh-100">
+    <div id="sidebar">
+        <a href="login.php">Back</a>
+        <a href="about.html">About</a>
+        <a href="help.html" class="active">Help / FAQ</a>
+        <a href="privacy.html">Privacy Policy</a>
+        <a href="contact.html" >Contact Us</a>
+    </div>
+    <div id="sidebarToggle">☰</div>
+    <div class="mt-3 text-center">
+                <button id="themeToggle" class="btn btn-sm btn-outline-primary"> ☀ Light Mode</button>
+            </div>
+        </div>
+    </div>
+
+<div class="container py-5" class="dark-mode d-flex flex-column vh-100" >
+  <h1 class="mb-4 text-center">❓ Help / FAQ</h1>
+
+  <div class="accordion" id="faqAccordion">
+
+    <!-- Dashboard -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingDashboard">
+        <button class="accordion-button" type="button" data-bs-toggle="collapse" data-bs-target="#collapseDashboard">
+          📊 Dashboard
+        </button>
+      </h2>
+      <div id="collapseDashboard" class="accordion-collapse collapse show" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> What does the dashboard show?<br>
+             <strong>A:</strong> It gives an overview of your account, activities, and quick links.</p>
+          <p><strong>Q:</strong> Can I customize it?<br>
+             <strong>A:</strong> Yes, you can personalize widgets and display preferences.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Settings -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingSettings">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseSettings">
+          ⚙ Settings
+        </button>
+      </h2>
+      <div id="collapseSettings" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> How do I change my password?<br>
+             <strong>A:</strong> Go to <em>Settings → Privacy & Security</em>.</p>
+          <p><strong>Q:</strong> Can I enable dark mode?<br>
+             <strong>A:</strong> Yes, in <em>Settings → Appearance</em>.</p>
+        </div>
+      </div>
+    </div>
+
+
+    <!-- Users -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingUsers">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseUsers">
+          👥 Users
+        </button>
+      </h2>
+      <div id="collapseUsers" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> How do I find other users?<br>
+             <strong>A:</strong> Use the <em>Search</em> bar by name or username.</p>
+          <p><strong>Q:</strong> Can I follow/unfollow?<br>
+             <strong>A:</strong> Yes, click <em>Follow</em> on their profile.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Posts -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingPosts">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapsePosts">
+          📝 Posts
+        </button>
+      </h2>
+      <div id="collapsePosts" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> How to create a post?<br>
+             <strong>A:</strong> Go to <em>Posts → Create Post</em>.</p>
+          <p><strong>Q:</strong> Can I edit or delete a post?<br>
+             <strong>A:</strong> Yes, use the options menu (⋮).</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Messages -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingMessages">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseMessages">
+          💬 Messages
+        </button>
+      </h2>
+      <div id="collapseMessages" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> How do I send a message?<br>
+             <strong>A:</strong> Go to a user profile and click <em>Message</em>.</p>
+          <p><strong>Q:</strong> Can I delete chats?<br>
+             <strong>A:</strong> Yes, open the chat and click <em>Delete</em>.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Search -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingSearch">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseSearch">
+          🔍 Search
+        </button>
+      </h2>
+      <div id="collapseSearch" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> What can I search?<br>
+             <strong>A:</strong> Users, posts, and Spotify tracks.</p>
+          <p><strong>Q:</strong> How to refine search?<br>
+             <strong>A:</strong> Use filters (users, posts, music).</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Notifications -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingNotifications">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseNotifications">
+          🔔 Notifications
+        </button>
+      </h2>
+      <div id="collapseNotifications" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> What notifications do I get?<br>
+             <strong>A:</strong> Follows, likes, comments, messages, Spotify updates.</p>
+          <p><strong>Q:</strong> Can I disable them?<br>
+             <strong>A:</strong> Yes, in <em>Settings → Notifications</em>.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Profile -->
+    <div class="accordion-item">
+      <h2 class="accordion-header" id="headingProfile">
+        <button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#collapseProfile">
+          👤 Profile
+        </button>
+      </h2>
+      <div id="collapseProfile" class="accordion-collapse collapse" data-bs-parent="#faqAccordion">
+        <div class="accordion-body">
+          <p><strong>Q:</strong> How do I update my profile picture?<br>
+             <strong>A:</strong> Go to <em>Profile → Edit Profile</em>.</p>
+          <p><strong>Q:</strong> Can I make my profile private?<br>
+             <strong>A:</strong> Yes, in <em>Privacy Settings</em>.</p>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+
+
+<!-- Bootstrap JS -->
+   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script> 
+    
+<script>
+    // Theme Toggle
+    const toggleBtn = document.getElementById('themeToggle');
+    toggleBtn.addEventListener('click', () => {
+        document.body.classList.toggle('dark-mode');
+        document.body.classList.toggle('light-mode');
+        toggleBtn.textContent = document.body.classList.contains('dark-mode') ? '☀ Light Mode' : '🌙 Dark Mode';
+    });
+
+     
+
+    // Sidebar Toggle
+    const sidebar = document.getElementById('sidebar');
+    const sidebarToggle = document.getElementById('sidebarToggle');
+    sidebarToggle.addEventListener('click', () => {
+        sidebar.style.left = sidebar.style.left === '0px' ? '-250px' : '0px';
+    });
+</script>
+</body>
+</html>
