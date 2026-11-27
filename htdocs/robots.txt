@@ -1,0 +1,21 @@
+# robots.txt for SocialFlow, an open-source student social network project.
+# Source code: https://github.com/Dishankcodes/php-social-media
+#
+# Public pages (home, about, help, contact, privacy, terms, sign up, log in) may be crawled.
+# Private app pages, uploads and server code are not meant for search engines.
+
+User-agent: *
+Allow: /
+Disallow: /includes/
+Disallow: /uploads/
+Disallow: /admin_
+Disallow: /control.php
+Disallow: /review.php
+Disallow: /setup_admin.php
+Disallow: /feed.php
+Disallow: /messages.php
+Disallow: /setting.php
+Disallow: /notifications.php
+
+# If you move to another domain, update this line.
+Sitemap: https://dishankcodes.ct.ws/sitemap.php

@@ -23,6 +23,15 @@ if (!is_file($__cfg)) {
 require_once $__cfg;
 unset($__cfg);
 
+// Defaults for settings added after a config.php was created (older configs keep working).
+foreach ([
+    'SITE_NAME' => 'SocialFlow', 'SITE_OWNER' => '', 'SITE_OWNER_URL' => '', 'SITE_REPO_URL' => '',
+    'CONTACT_EMAIL' => '', 'UPLOAD_MAX_BYTES' => 5 * 1024 * 1024,
+] as $__k => $__v) {
+    if (!defined($__k)) define($__k, $__v);
+}
+unset($__k, $__v);
+
 // ---------------------------------------------------------------- errors
 error_reporting(E_ALL);
 ini_set('display_errors', APP_ENV === 'development' ? '1' : '0');

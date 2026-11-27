@@ -12,3 +12,6 @@ htdocs/uploads/*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local deploy packages (contain config)
+deploy/

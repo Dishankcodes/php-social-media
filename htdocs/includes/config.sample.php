@@ -38,3 +38,11 @@ define('GOOGLE_CLIENT_SECRET', '');
 
 // --- Uploads ---
 define('UPLOAD_MAX_BYTES', 5 * 1024 * 1024); // 5 MB (InfinityFree allows ~10 MB)
+
+// --- Public site identity (shown on the home page, footer, privacy & terms pages) ---
+// Real owner info makes the site look trustworthy (and helps with Google Safe Browsing reviews).
+define('SITE_NAME', 'SocialFlow');
+define('SITE_OWNER', 'Dishank');                                   // your name as you want it shown
+define('SITE_OWNER_URL', 'https://github.com/Dishankcodes');       // your GitHub / portfolio
+define('SITE_REPO_URL', 'https://github.com/Dishankcodes/php-social-media');
+define('CONTACT_EMAIL', '');                                        // optional public contact email

@@ -35,6 +35,7 @@ $feedbackRows = db_all('SELECT id, full_name, email, rating, review, created_at 
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Admin Review</title>
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <?= csrf_meta() ?>
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
     <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">

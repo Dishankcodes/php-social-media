@@ -5,7 +5,9 @@ DirectoryIndex index.php
 AddDefaultCharset UTF-8
 
 
-# Block dotfiles and docs anywhere under the web root
+# Block dotfiles and docs anywhere under the web root.
+# FilesMatch checks file NAMES only, so /.well-known/security.txt and /robots.txt stay reachable,
+# and .txt / .xml are deliberately not in this list.
 <FilesMatch "^\.|\.(md|sql|log|ini|bak|sh)$">
     Require all denied
 </FilesMatch>
@@ -14,10 +16,18 @@ AddDefaultCharset UTF-8
     RewriteEngine On
 
     # Force HTTPS on the live site (skipped on localhost)
-    RewriteCond %{HTTP_HOST} !^(localhost|127\.0\.0\.1)(:\d+)?$ [NC]
+    RewriteCond %{HTTP_HOST} !^(localhost|127\.0\.0\.1)(:\d+)?$
     RewriteCond %{HTTPS} off
     RewriteCond %{HTTP:X-Forwarded-Proto} !https
     RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+    # The old static .html pages were replaced by .php pages; keep old links and bookmarks working.
+    # The path is taken from REQUEST_URI so the redirect is also right when the site lives in a sub-folder.
+    RewriteCond %{REQUEST_URI} ^(.*/)(about|help|contact|privacy)\.html$
+    RewriteRule ^(about|help|contact|privacy)\.html$ %1%2.php [R=301,L]
+
+    # Browsers ask for /favicon.ico automatically; serve the SVG logo instead of a 404.
+    RewriteRule ^favicon\.ico$ assets/img/favicon.svg [L,T=image/svg+xml]
 
     # includes/ holds config + libraries: never served directly (backup for includes/.htaccess)
     RewriteRule ^includes(/|$) - [F,L]
@@ -40,6 +50,7 @@ AddDefaultCharset UTF-8
     ExpiresByType image/jpeg "access plus 7 days"
     ExpiresByType image/gif "access plus 7 days"
     ExpiresByType image/webp "access plus 7 days"
+    ExpiresByType image/svg+xml "access plus 7 days"
 </IfModule>
 
 <IfModule mod_deflate.c>

@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/auth_helpers.php';
+require_once __DIR__ . '/includes/auth_chrome.php';
 
 const LOGIN_GENERIC_ERROR = 'Invalid email or password.';
 const LOGIN_LOCKED_ERROR  = 'Too many failed attempts. Please wait 15 minutes and try again.';
@@ -115,10 +116,13 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <?= csrf_meta() ?>
-    <title>Login Page</title>
+    <title>Log in · <?= e(auth_site_name()) ?></title>
+    <meta name="description" content="Log in to <?= e(auth_site_name()) ?>, an open-source social network built with PHP and MySQL as a student portfolio project.">
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
 
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
     <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">
+    <link rel="stylesheet" href="assets/css/auth.css">
     <script src="assets/js/jquery-3.7.1.min.js"></script>
     <script src="assets/js/bootstrap.bundle.min.js"></script>
     <?= csrf_script() ?>
@@ -238,21 +242,22 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
     </style>
 </head>
 
-<body class="dark-mode d-flex flex-column vh-100">
+<body class="dark-mode d-flex flex-column min-vh-100">
     <div id="sidebar">
-        <a href="about.html">About</a>
-        <a href="help.html">Help / FAQ</a>
-        <a href="privacy.html">Privacy Policy</a>
-        <a href="contact.html">Contact Us</a>
+        <a href="index.php">Home</a>
+        <a href="about.php">About</a>
+        <a href="help.php">Help / FAQ</a>
+        <a href="privacy.php">Privacy Policy</a>
+        <a href="terms.php">Terms of Use</a>
+        <a href="contact.php">Contact Us</a>
     </div>
-    <div id="sidebarToggle">☰</div>
+    <div id="sidebarToggle" role="button" tabindex="0" aria-label="Open site menu">☰</div>
 
-    <div class="flex-grow-1 d-flex align-items-center">
+    <div class="flex-grow-1 d-flex align-items-center px-3 pt-5">
         <div class="login-box shadow" style="padding:30px; width:200%;">
-            <marquee behavior="scroll" direction="left" class="mb-2">Hello Welcome To Our Website.</marquee>
-            <div class="d-flex justify-content-between align-items-center mb-3">
-                <h4>SocialFlow</h4>
-            </div>
+            <?php auth_brand_row(); ?>
+            <h1 class="auth-title">Log in to <?= e(auth_site_name()) ?></h1>
+            <p class="auth-sub">Welcome back. New here? <a href="register.php">Create a free account</a>.</p>
 
             <div class="d-flex mb-3 justify-content-around border-bottom">
                 <div id="userTab" class="tab-btn active" onclick="switchTab('user')">👤 User</div>
@@ -284,7 +289,7 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
                     <a href="forget.php" id="forgotPasswordLink" style="text-decoration:none;">Forgot password?</a>
                 </div>
 
-                <button type="submit" class="btn btn-primary w-100" name="user_login" value="1">Login as User</button>
+                <button type="submit" class="btn btn-primary w-100" name="user_login" value="1">Log in</button>
                 <?php if (google_login_enabled()): ?>
                     <a href="google_login.php"
                         class="btn btn-light w-100 mt-2 d-flex align-items-center justify-content-center gap-2">
@@ -292,7 +297,7 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
                     </a>
                 <?php endif; ?>
                 <p class="signup-link mt-2" style="text-align:center">
-                    Don’t have account?
+                    Don’t have an account?
                     <a href="register.php">Create one</a>
                 </p>
             </form>
@@ -308,8 +313,10 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
                     <input type="password" class="form-control" placeholder="Enter admin password" name="password"
                         autocomplete="current-password" required>
                 </div>
-                <button type="submit" class="btn btn-primary w-100 mt-2" name="admin_login" value="1">Login as Admin</button>
+                <button type="submit" class="btn btn-primary w-100 mt-2" name="admin_login" value="1">Log in as admin</button>
             </form>
+
+            <?php auth_trust_note(); ?>
 
             <div class="mt-3 text-center">
                 <button id="themeToggle" class="btn btn-sm btn-outline-primary" type="button"> ☀ Light Mode</button>
@@ -317,10 +324,7 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
         </div>
     </div>
 
-    <footer>
-        &copy; 2025 SocialFlow.@DishankPrajapati |
-        <a href="privacy.html" style="color: #0d6efd; text-decoration: none;">Privacy</a>
-    </footer>
+    <?php auth_footer(); ?>
 
     <script>
         // Theme Toggle
@@ -346,6 +350,9 @@ $activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
         const sidebarToggle = document.getElementById('sidebarToggle');
         sidebarToggle.addEventListener('click', () => {
             sidebar.style.left = sidebar.style.left === '0px' ? '-250px' : '0px';
+        });
+        sidebarToggle.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); sidebarToggle.click(); }
         });
 
         // Re-open the tab that was used (e.g. after a failed admin login)

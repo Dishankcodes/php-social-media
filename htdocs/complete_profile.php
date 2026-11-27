@@ -99,6 +99,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <?= csrf_meta() ?>
     <title>Complete Your Profile</title>
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <style>
         body {
             background: #f0f0f0;

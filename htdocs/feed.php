@@ -40,6 +40,7 @@ $posts = feed_attach_extras(array_slice($posts, 0, FEED_PAGE_SIZE), $user_id);
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <?= csrf_meta() ?>
   <title>Feed</title>
+  <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="assets/css/bootstrap.min.css">
   <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">
   <style>

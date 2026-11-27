@@ -1,0 +1,7 @@
+# Security contact for SocialFlow, an open-source student social network project.
+# Please report security problems privately if you can (GitHub "Report a vulnerability"
+# on the repository's Security tab), or open an issue without exploit details.
+Contact: https://github.com/Dishankcodes/php-social-media/issues
+Expires: 2027-11-27T00:00:00Z
+Preferred-Languages: en
+Policy: https://github.com/Dishankcodes/php-social-media

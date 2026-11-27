@@ -360,6 +360,7 @@ $msg_error   = flash('settings_error');
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>User Settings</title>
+  <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
   <?= csrf_meta() ?>
   <link rel="stylesheet" href="assets/css/bootstrap.min.css">
   <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">

@@ -88,6 +88,7 @@ $activities = array_slice($activities, 0, 15);
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Admin Dashboard</title>
+  <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
 
   <?= csrf_meta() ?>
   <link rel="stylesheet" href="assets/css/bootstrap.min.css">

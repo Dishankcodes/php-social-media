@@ -26,6 +26,7 @@ $backUrl = !empty($_SESSION['adminname']) ? 'admin_dashboard.php' : 'profile.php
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Log out</title>
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
 </head>
 <body class="bg-light">

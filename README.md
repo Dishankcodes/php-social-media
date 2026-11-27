@@ -54,7 +54,8 @@ php-social-media/
 │   ├── admin_dashboard.php  admin_user.php  admin_post.php
 │   ├── admin_profiles.php  admin_setting.php  control.php  review.php
 │   ├── setup_admin.php      ONE-TIME page to create the first admin (delete after use)
-│   ├── about.html  contact.html  help.html  privacy.html
+│   ├── about.php  help.php  contact.php  privacy.php  terms.php   public pages
+│   ├── sitemap.php  robots.txt  .well-known/security.txt
 │   ├── .htaccess            HTTPS redirect, security headers, caching
 │   ├── assets/
 │   │   ├── css/             bootstrap, bootstrap-icons, site styles
@@ -94,7 +95,7 @@ php-social-media/
 ### 3. Import the tables
 1. On the same MySQL page, click **Admin** (phpMyAdmin) next to your database.
 2. Select the database on the left, open the **Import** tab, choose `database/schema.sql` from this project, and click **Go**.
-3. You should now see 13 tables (users, posts, messages and so on).
+3. You should now see 14 tables (users, posts, messages and so on).
 
 ### 4. Create your config file
 1. In this project, copy `htdocs/includes/config.sample.php` to **`htdocs/includes/config.php`**.
@@ -151,6 +152,31 @@ Register a normal user, upload a profile photo, make a post with an image, follo
 > InfinityFree shows a short browser check on the first visit and doesn't allow pure API/bot traffic. That's normal for free hosting and doesn't affect real visitors.
 
 ---
+
+## Updating the live site
+
+When you change the code later:
+
+1. Upload the changed files to the server's `htdocs/`, replacing the old ones. You can also upload everything except `includes/config.php`, because **never overwrite the live config**. If you upload a zip, make sure it doesn't contain `includes/config.php` before you extract it.
+2. If `database/schema.sql` gained a new table, run only that table's `CREATE TABLE ...;` block in phpMyAdmin → **SQL**. Don't re-import the whole file on a live site, because it drops existing tables and deletes your data.
+3. Don't upload `setup_admin.php` again once an admin exists.
+
+## If Chrome shows "Dangerous site"
+
+Free hosting domains (`*.ct.ws`, `*.rf.gd`, `*.infinityfreeapp.com` and similar) are heavily abused by scammers, so Google Safe Browsing sometimes flags new sites on them, especially ones with a login form. Your code is not the problem. To get it cleared:
+
+1. Open **Google Search Console**: https://search.google.com/search-console, click **Add property → URL prefix**, and enter `https://your-site/`.
+2. Verify ownership with the **HTML file** method:
+   1. Download the `googleXXXXXXXX.html` file Google gives you.
+   2. Upload it into the server's `htdocs/`.
+   3. Click **Verify**.
+3. Open **Security & Manual Actions → Security issues** to see what was flagged.
+4. Click **Request Review**. In the box, write something honest and specific, for example:
+   > SocialFlow is my open-source student portfolio project (source: https://github.com/Dishankcodes/php-social-media). It is a small social network with its own accounts; it does not imitate any other service or ask for passwords of other sites. The site has an About page, Privacy Policy, Terms of Use and contact page, and serves no downloads. Please re-review.
+5. Reviews usually take 1–3 days. You can check the status at https://transparencyreport.google.com/safe-browsing/search (enter your domain).
+6. Also report it as a false positive at https://safebrowsing.google.com/safebrowsing/report_error/.
+
+If free domains keep getting flagged, connect a cheap custom domain (InfinityFree supports this for free). That is the long-term fix.
 
 ## Run locally (XAMPP)
 

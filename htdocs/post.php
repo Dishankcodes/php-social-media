@@ -99,6 +99,7 @@ $max_mb = round(UPLOAD_MAX_BYTES / 1048576);
     <meta name="viewport" content="width=device-width,initial-scale=1">
     <?= csrf_meta() ?>
     <title>Posts</title>
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
     <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">
     <style>

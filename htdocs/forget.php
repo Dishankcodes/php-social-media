@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/auth_helpers.php';
+require_once __DIR__ . '/includes/auth_chrome.php';
 require_once __DIR__ . '/includes/mail_helper.php';
 
 const OTP_EXPIRY        = 600;  // seconds an emailed code stays valid
@@ -238,8 +239,12 @@ $step = $pr['step'] ?? 'verify';
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <?= csrf_meta() ?>
-    <title>Forgot Password</title>
+    <title>Reset your password · <?= e(auth_site_name()) ?></title>
+    <meta name="description" content="Reset the password for your <?= e(auth_site_name()) ?> account, an open-source student social network project.">
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
+    <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">
+    <link rel="stylesheet" href="assets/css/auth.css">
     <script src="assets/js/bootstrap.bundle.min.js"></script>
     <?= csrf_script() ?>
     <style>
@@ -279,11 +284,12 @@ $step = $pr['step'] ?? 'verify';
     </style>
 </head>
 
-<body class="dark-mode d-flex flex-column vh-100">
+<body class="dark-mode d-flex flex-column min-vh-100">
 
     <div class="flex-grow-1 d-flex align-items-center px-3">
         <div class="forgot-box shadow">
-            <h4 class="mb-3 text-center">Forgot Password</h4>
+            <?php auth_brand_row(); ?>
+            <h1 class="auth-title">Reset your password</h1>
 
             <!-- Alerts -->
             <?php if ($errorMsg !== null): ?>
@@ -297,7 +303,7 @@ $step = $pr['step'] ?? 'verify';
 
             <!-- Step 1: Verification Form -->
             <?php if ($step === 'verify'): ?>
-                <p class="text-center">Enter your details to verify your account.</p>
+                <p class="auth-sub">Enter the first name, email and phone number you used when you signed up. If they match, we'll email you a 6-digit code.</p>
                 <form method="POST" action="forget.php">
                     <?= csrf_field() ?>
                     <div class="mb-3"><input type="text" name="first_name" class="form-control"
@@ -359,15 +365,15 @@ $step = $pr['step'] ?? 'verify';
             <?php endif; ?>
 
             <div class="text-center mt-3">
-                <a href="login.php" style="color:#0d6efd;">← Back to Login</a>
+                <a href="login.php" style="color:#0d6efd;">← Back to log in</a>
             </div>
+
+            <?php auth_trust_note(); ?>
 
         </div>
     </div>
 
-    <footer>
-        &copy; 2025 SocialFlow.@DishankPrajapati.
-    </footer>
+    <?php auth_footer(); ?>
 
 </body>
 

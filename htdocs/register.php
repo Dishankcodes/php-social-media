@@ -1,6 +1,7 @@
 <?php
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/auth_helpers.php';
+require_once __DIR__ . '/includes/auth_chrome.php';
 
 // Logged-in users don't need to register.
 if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'GET' && current_user_id()) {
@@ -92,9 +93,12 @@ $oldCode = $old['country_code'] ?? '+91';
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <?= csrf_meta() ?>
-    <title>Create Account</title>
+    <title>Create an account · <?= e(auth_site_name()) ?></title>
+    <meta name="description" content="Create a free account on <?= e(auth_site_name()) ?>, an open-source social network built with PHP and MySQL as a student portfolio project.">
+    <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="assets/css/bootstrap.min.css">
     <link rel="stylesheet" href="assets/css/bootstrap-icons.min.css">
+    <link rel="stylesheet" href="assets/css/auth.css">
     <script src="assets/js/jquery-3.7.1.min.js"></script>
     <script src="assets/js/bootstrap.bundle.min.js"></script>
     <?= csrf_script() ?>
@@ -200,7 +204,7 @@ $oldCode = $old['country_code'] ?? '+91';
         }
     </style>
 </head>
-<body class="dark-mode d-flex flex-column vh-100">
+<body class="dark-mode d-flex flex-column min-vh-100">
 
     <?php if (google_login_enabled()): ?>
     <!-- TOP RIGHT GOOGLE SIGN-IN BUTTON -->
@@ -218,18 +222,20 @@ $oldCode = $old['country_code'] ?? '+91';
     </div>
     <?php endif; ?>
     <div id="sidebar">
-        <a href="about.html">About</a>
-        <a href="help.html">Help / FAQ</a>
-        <a href="privacy.html">Privacy Policy</a>
-        <a href="contact.html">Contact Us</a>
+        <a href="index.php">Home</a>
+        <a href="about.php">About</a>
+        <a href="help.php">Help / FAQ</a>
+        <a href="privacy.php">Privacy Policy</a>
+        <a href="terms.php">Terms of Use</a>
+        <a href="contact.php">Contact Us</a>
     </div>
-    <div id="sidebarToggle">☰</div>
+    <div id="sidebarToggle" role="button" tabindex="0" aria-label="Open site menu">☰</div>
 
-    <div class="flex-grow-1 d-flex align-items-center">
+    <div class="flex-grow-1 d-flex align-items-center px-3 pt-5">
         <div class="login-box shadow" style="padding:30px; width:100%;">
-            <marquee behavior="scroll" direction="left" class="mb-2">Hello! Create your account to join SocialFlow.
-            </marquee>
-            <h4 class="mb-3">Create Account</h4>
+            <?php auth_brand_row(); ?>
+            <h1 class="auth-title">Create your <?= e(auth_site_name()) ?> account</h1>
+            <p class="auth-sub">It's free. Already a member? <a href="login.php">Log in</a>.</p>
             <?php if ($errorMsg !== null): ?>
                 <div class="alert alert-danger text-center py-2"><?= e($errorMsg) ?></div>
             <?php endif; ?>
@@ -280,22 +286,24 @@ $oldCode = $old['country_code'] ?? '+91';
                 <button type="submit" class="btn btn-primary w-100" name="register" value="1">Create Account</button>
             </form>
 
+            <?php auth_trust_note(); ?>
+
             <div class="mt-3 text-center">
-                Already have an account? <a href="login.php" style="color:#0d6efd;">Login</a>
+                Already have an account? <a href="login.php" style="color:#0d6efd;">Log in</a>
             </div>
         </div>
     </div>
 
-    <footer>
-        &copy; 2025 SocialFlow.@DishankPrajapati |
-        <a href="privacy.html" style="color: #0d6efd; text-decoration: none;">Privacy</a>
-    </footer>
+    <?php auth_footer(); ?>
 
     <script>
         const sidebar = document.getElementById('sidebar');
         const sidebarToggle = document.getElementById('sidebarToggle');
         sidebarToggle.addEventListener('click', () => {
             sidebar.style.left = sidebar.style.left === '0px' ? '-250px' : '0px';
+        });
+        sidebarToggle.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); sidebarToggle.click(); }
         });
     </script>
 </body>

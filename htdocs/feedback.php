@@ -54,6 +54,7 @@ $myFeedback = db_all('SELECT full_name, rating, review, created_at FROM feedback
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Feedback / Review Page</title>
+<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
     
     
 <?= csrf_meta() ?>

@@ -1,0 +1,101 @@
+/* auth.css — shared trust/branding bits for login.php, register.php and forget.php.
+   Only adds the brand row, the back link, the privacy note and the in-flow footer;
+   each page keeps its own existing look (body.dark-mode / body.light-mode). */
+
+.auth-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+}
+
+.auth-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    color: inherit;
+    text-decoration: none;
+    font-weight: 700;
+    font-size: 1.25rem;
+}
+
+.auth-brand:hover { color: inherit; }
+.auth-brand img { width: 36px; height: 36px; flex: none; }
+
+.auth-back {
+    font-size: 0.9rem;
+    text-decoration: none;
+    color: #0d6efd;
+}
+
+body.dark-mode .auth-back { color: #6ea8fe; }
+.auth-back:hover { text-decoration: underline; }
+
+.auth-title {
+    font-size: 1.35rem;
+    font-weight: 600;
+    margin: 0 0 4px;
+}
+
+.auth-sub {
+    font-size: 0.92rem;
+    margin: 0 0 16px;
+    opacity: 0.8;
+}
+
+.auth-note {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin: 18px 0 0;
+    padding: 12px 14px;
+    font-size: 0.85rem;
+    line-height: 1.45;
+    border-radius: 8px;
+    background: rgba(12, 116, 114, 0.08);
+    border: 1px solid rgba(12, 116, 114, 0.25);
+}
+
+body.dark-mode .auth-note {
+    background: rgba(94, 196, 192, 0.08);
+    border-color: rgba(94, 196, 192, 0.25);
+}
+
+.auth-note .bi { color: #0c7472; font-size: 1rem; line-height: 1.3; }
+body.dark-mode .auth-note .bi { color: #5ec4c0; }
+.auth-note p { margin: 0; }
+.auth-note a { color: #0d6efd; }
+body.dark-mode .auth-note a { color: #6ea8fe; }
+
+/* In-flow footer (replaces the old fixed bar so it never covers the form on small screens). */
+footer.auth-footer {
+    position: static;
+    width: 100%;
+    margin-top: 24px;
+    padding: 14px 16px;
+    text-align: center;
+    font-size: 0.85rem;
+    line-height: 1.6;
+}
+
+body.light-mode footer.auth-footer {
+    background-color: #ffffff;
+    color: #212529;
+    border-top: 1px solid #dee2e6;
+}
+
+body.dark-mode footer.auth-footer {
+    background-color: #121212;
+    color: #e9ecef;
+    border-top: 1px solid #333;
+}
+
+.auth-footer nav { margin-bottom: 4px; }
+.auth-footer nav a { color: #0d6efd; text-decoration: none; margin: 0 4px; }
+body.dark-mode .auth-footer nav a { color: #6ea8fe; }
+.auth-footer nav a:hover { text-decoration: underline; }
+.auth-footer .auth-footer-sep { opacity: 0.5; }
+.auth-footer p { margin: 0; opacity: 0.85; }
+.auth-footer p a { color: inherit; text-decoration: underline; }

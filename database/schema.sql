@@ -8,6 +8,7 @@
 SET NAMES utf8mb4;
 SET FOREIGN_KEY_CHECKS = 0;
 
+DROP TABLE IF EXISTS contact_messages;
 DROP TABLE IF EXISTS login_attempts;
 DROP TABLE IF EXISTS notifications;
 DROP TABLE IF EXISTS messages;
@@ -264,6 +265,22 @@ CREATE TABLE login_attempts (
   PRIMARY KEY (id),
   KEY idx_login_attempts_lookup (scope, identifier, created_at),
   KEY idx_login_attempts_ip (scope, ip_address, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ---------------------------------------------------------------------
+-- contact_messages  (contact.php public contact form; read them in phpMyAdmin)
+-- No user_id: the form is public. ip is kept only for abuse handling.
+-- ---------------------------------------------------------------------
+CREATE TABLE contact_messages (
+  id          INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  name        VARCHAR(100) NOT NULL,
+  email       VARCHAR(191) NOT NULL,
+  subject     VARCHAR(150) NOT NULL,
+  message     TEXT NOT NULL,
+  ip          VARCHAR(45)  NOT NULL DEFAULT '',
+  created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  KEY idx_contact_created (created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ---------------------------------------------------------------------
