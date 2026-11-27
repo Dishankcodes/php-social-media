@@ -1,7 +1,14 @@
-main/config.php
-main/uploads/*
-!main/uploads/.htaccess
-!main/uploads/index.html
+# Secrets — never commit
+htdocs/includes/config.php
+
+# User uploads (keep only the protection files)
+htdocs/uploads/*
+!htdocs/uploads/.htaccess
+!htdocs/uploads/index.html
+
+# OS / editor / logs
 *.log
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
