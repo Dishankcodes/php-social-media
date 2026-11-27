@@ -1,138 +1,247 @@
 <?php
-session_start();
-include 'db_connect.php';
-require_once 'mail_helper.php';
+require_once __DIR__ . '/app.php';
+require_once __DIR__ . '/inc_auth_helpers.php';
+require_once __DIR__ . '/mail_helper.php';
 
-define('DEV_MODE', false);
-define('OTP_EXPIRY', 600);
+const OTP_EXPIRY        = 600;  // seconds an emailed code stays valid
+const OTP_MAX_ATTEMPTS  = 5;    // wrong guesses before the code is thrown away
+const OTP_RESEND_WAIT   = 60;   // seconds between resends
+const OTP_MAX_RESENDS   = 3;
+const RESET_WINDOW      = 600;  // seconds to choose a new password after verifying
 
-$verified = false;
+csrf_protect_post();
 
-// Step 1: Verify user identity
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['verify_user'])) {
-    $first_name = mysqli_real_escape_string($conn, $_POST['first_name']);
-    $email = mysqli_real_escape_string($conn, $_POST['email']);
-    $phone = mysqli_real_escape_string($conn, $_POST['phone']);
+/** Password-reset state lives in one session array: $_SESSION['pr']. */
+function pr_clear(): void
+{
+    unset($_SESSION['pr']);
+}
 
-    $sql = "SELECT * FROM users WHERE first_name='$first_name' AND email='$email' AND phone='$phone'";
-    $result = mysqli_query($conn, $sql);
+function pr_new_otp(): string
+{
+    return (string)random_int(100000, 999999);
+}
 
-    if (mysqli_num_rows($result) == 1) {
+function pr_otp_hash(string $otp, string $key): string
+{
+    // Keyed per reset flow so the stored value is useless on its own.
+    return hash_hmac('sha256', $otp, $key);
+}
 
-        // Generate OTP
-        $otp = rand(100000, 999999);
+function pr_mask_email(string $email): string
+{
+    $at = strrpos($email, '@');
+    if ($at === false) return $email;
+    $name = substr($email, 0, $at);
+    return mb_substr($name, 0, 1) . str_repeat('*', max(2, min(6, mb_strlen($name) - 1))) . substr($email, $at);
+}
 
-        // Save in session
-        $_SESSION['verified_user'] = $email;
-        $_SESSION['verified_name'] = $first_name;
-        $_SESSION['otp'] = $otp;
-        $_SESSION['otp_time'] = time();
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$pr = is_array($_SESSION['pr'] ?? null) ? $_SESSION['pr'] : null;
 
-        // SEND OTP via PHPMailer
-        if (sendOTPEmail($email, $otp)) {
-            $_SESSION['success'] = "OTP sent to your email.";
-        } else {
-            $_SESSION['error'] = "Failed to send OTP. Check SMTP.";
+// Expired reset flow → start over.
+if ($pr && ($pr['step'] ?? '') === 'otp' && time() - (int)$pr['otp_time'] > OTP_EXPIRY + 1800) {
+    pr_clear();
+    $pr = null;
+}
+if ($pr && ($pr['step'] ?? '') === 'reset' && time() - (int)($pr['verified_at'] ?? 0) > RESET_WINDOW) {
+    pr_clear();
+    $pr = null;
+    $_SESSION['error'] = 'Your reset session expired. Please start again.';
+}
+
+// ---------------------------------------------------------------- Step 1: verify identity, send code
+if ($method === 'POST' && isset($_POST['verify_user'])) {
+    $first_name = post_str('first_name', 100);
+    $email      = post_str('email', 190);
+    $phone      = auth_digits(post_str('phone', 30));
+
+    if ($first_name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        $_SESSION['error'] = 'Please enter your first name and a valid email address.';
+        redirect('forget.php');
+    }
+    if (!mail_configured()) {
+        $_SESSION['error'] = 'Password reset by email is not available right now. Please contact support.';
+        redirect('forget.php');
+    }
+    if (!rate_limit('pr_verify', 5, 900) || auth_too_many_attempts('pw_reset', $email, 3, 10, 3600)) {
+        $_SESSION['error'] = 'Too many reset requests. Please wait a while and try again.';
+        redirect('forget.php');
+    }
+    auth_record_attempt('pw_reset', $email);
+
+    $user = db_one('SELECT id, email, first_name, phone FROM users WHERE email = ? LIMIT 1', [$email]);
+    $match = false;
+    if ($user) {
+        $nameOk = mb_strtolower(trim((string)$user['first_name'])) === mb_strtolower($first_name);
+        $stored = auth_digits((string)($user['phone'] ?? ''));
+        // Accept the number with or without the country code; accounts without a phone (Google) skip this.
+        $phoneOk = $stored === '' || ($phone !== '' && strlen($phone) >= 7 && str_ends_with($stored, $phone));
+        $match = $nameOk && $phoneOk;
+    }
+
+    $otp = pr_new_otp();
+    $key = bin2hex(random_bytes(16));
+    if ($match) {
+        if (!sendOTPEmail((string)$user['email'], $otp)) {
+            $_SESSION['error'] = "We couldn't send the code right now. Please try again later.";
+            redirect('forget.php');
         }
+    }
 
-        $_SESSION['step'] = "otp";
+    // Same response whether or not the details matched (no account enumeration).
+    // For a non-match the state holds uid 0, so no code can ever succeed.
+    $_SESSION['pr'] = [
+        'step'        => 'otp',
+        'uid'         => $match ? (int)$user['id'] : 0,
+        'email'       => $match ? (string)$user['email'] : $email,
+        'name'        => $match ? (string)$user['first_name'] : $first_name,
+        'key'         => $key,
+        'otp_hash'    => $match ? pr_otp_hash($otp, $key) : '',
+        'otp_time'    => time(),
+        'attempts'    => 0,
+        'resends'     => 0,
+        'last_sent'   => time(),
+        'verified'    => false,
+    ];
+    $_SESSION['success'] = 'If the details match an account, a 6-digit code has been sent to that email.';
+    redirect('forget.php');
+}
 
+// ---------------------------------------------------------------- Step 2: verify code
+if ($method === 'POST' && isset($_POST['verify_otp'])) {
+    if (!$pr || ($pr['step'] ?? '') !== 'otp') {
+        pr_clear();
+        $_SESSION['error'] = 'Session expired. Please verify your details again.';
+        redirect('forget.php');
+    }
+    $entered = auth_digits(post_str('otp', 20));
+
+    if (time() - (int)$pr['otp_time'] > OTP_EXPIRY) {
+        $_SESSION['error'] = 'This code has expired. Please request a new one.';
+        redirect('forget.php');
+    }
+    if ((int)$pr['attempts'] >= OTP_MAX_ATTEMPTS) {
+        $_SESSION['error'] = 'Too many wrong codes. Please request a new code.';
+        redirect('forget.php');
+    }
+
+    // For a non-matching request otp_hash is '' and uid is 0, so this is always false
+    // (and the user sees exactly the same messages as for a wrong code).
+    $valid = strlen($entered) === 6 && (int)$pr['uid'] > 0 && $pr['otp_hash'] !== ''
+        && hash_equals($pr['otp_hash'], pr_otp_hash($entered, (string)$pr['key']));
+
+    if ($valid) {
+        session_regenerate_id(true);
+        $_SESSION['pr']['step']        = 'reset';
+        $_SESSION['pr']['verified']    = true;
+        $_SESSION['pr']['verified_at'] = time();
+        $_SESSION['pr']['otp_hash']    = '';   // single use
+        $_SESSION['success'] = 'Code verified! You can now choose a new password.';
     } else {
-        $_SESSION['error'] = "User not found or details do not match.";
+        $_SESSION['pr']['attempts'] = (int)$pr['attempts'] + 1;
+        $left = OTP_MAX_ATTEMPTS - $_SESSION['pr']['attempts'];
+        $_SESSION['error'] = $left > 0
+            ? "Invalid code. {$left} attempt" . ($left === 1 ? '' : 's') . ' left.'
+            : 'Too many wrong codes. Please request a new code.';
     }
+    redirect('forget.php');
 }
 
-// Step 2: Verify OTP
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['verify_otp'])) {
-    $entered_otp = $_POST['otp'];
-
-    if ($entered_otp == $_SESSION['otp']) {
-        $_SESSION['step'] = "reset";
-        $_SESSION['success'] = "OTP Verified! You can now reset password.";
-    } else {
-        $_SESSION['error'] = "Invalid OTP. Try again.";
+// ---------------------------------------------------------------- Resend code
+if ($method === 'POST' && isset($_POST['resend_otp'])) {
+    if (!$pr || ($pr['step'] ?? '') !== 'otp') {
+        pr_clear();
+        $_SESSION['error'] = 'Session expired. Please verify your details again.';
+        redirect('forget.php');
     }
-}
-
-// Resend OTP
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['resend_otp'])) {
-
-    if (!isset($_SESSION['verified_user'])) {
-        $_SESSION['error'] = "Session expired. Please verify again.";
-        unset($_SESSION['step']);
-        header("Location: forget.php");
-        exit;
+    $wait = OTP_RESEND_WAIT - (time() - (int)$pr['last_sent']);
+    if ($wait > 0) {
+        $_SESSION['error'] = "Please wait {$wait} seconds before requesting another code.";
+        redirect('forget.php');
+    }
+    if ((int)$pr['resends'] >= OTP_MAX_RESENDS) {
+        pr_clear();
+        $_SESSION['error'] = 'Too many codes requested. Please start again later.';
+        redirect('forget.php');
     }
 
-    // Generate a NEW OTP
-    $otp = rand(100000, 999999);
-    $_SESSION['otp'] = $otp;
-    $_SESSION['otp_time'] = time();
+    $otp = pr_new_otp();
+    if ((int)$pr['uid'] > 0 && !sendOTPEmail((string)$pr['email'], $otp)) {
+        $_SESSION['error'] = "We couldn't send a new code right now. Please try again later.";
+        redirect('forget.php');
+    }
+    $_SESSION['pr']['otp_hash']  = (int)$pr['uid'] > 0 ? pr_otp_hash($otp, (string)$pr['key']) : '';
+    $_SESSION['pr']['otp_time']  = time();
+    $_SESSION['pr']['last_sent'] = time();
+    $_SESSION['pr']['attempts']  = 0;
+    $_SESSION['pr']['resends']   = (int)$pr['resends'] + 1;
+    $_SESSION['success'] = 'A new code has been sent if the details matched an account.';
+    redirect('forget.php');
+}
 
-    // Send using PHPMailer
-    if (sendOTPEmail($_SESSION['verified_user'], $otp)) {
-        $_SESSION['success'] = "New OTP sent to your email.";
-    } else {
-        $_SESSION['error'] = "Failed to send new OTP.";
+// ---------------------------------------------------------------- Back / start over
+if ($method === 'POST' && isset($_POST['back_step'])) {
+    pr_clear();
+    $_SESSION['success'] = 'Please verify your details again.';
+    redirect('forget.php');
+}
+
+// ---------------------------------------------------------------- Step 3: set new password
+if ($method === 'POST' && isset($_POST['reset_password'])) {
+    $allowed = $pr
+        && ($pr['step'] ?? '') === 'reset'
+        && ($pr['verified'] ?? false) === true
+        && (int)($pr['uid'] ?? 0) > 0
+        && time() - (int)($pr['verified_at'] ?? 0) <= RESET_WINDOW;
+
+    if (!$allowed) {
+        pr_clear();
+        $_SESSION['error'] = 'Unauthorized or expired request. Please start again.';
+        redirect('forget.php');
     }
 
-    $_SESSION['step'] = "otp"; // stay on OTP screen
-    header("Location: forget.php");
-    exit;
-}
+    $new     = is_string($_POST['new_password'] ?? null) ? $_POST['new_password'] : '';
+    $confirm = is_string($_POST['confirm_password'] ?? null) ? $_POST['confirm_password'] : '';
 
-// Back button
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['back_step'])) {
-
-    unset($_SESSION['verified_user']);
-    unset($_SESSION['verified_name']);
-    unset($_SESSION['otp']);
-    unset($_SESSION['otp_time']);
-    unset($_SESSION['step']);
-
-    $_SESSION['success'] = "Please verify your details again.";
-
-    header("Location: forget.php");
-    exit;
-}
-
-// Step 3: Reset password
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['reset_password'])) {
-    if (isset($_SESSION['verified_user'])) {
-        $email = $_SESSION['verified_user'];
-        $new_password = mysqli_real_escape_string($conn, $_POST['new_password']);
-
-        $sql = "UPDATE users SET password='$new_password' WHERE email='$email'";
-        if (mysqli_query($conn, $sql)) {
-
-            unset($_SESSION['verified_user']);
-            unset($_SESSION['verified_name']);
-            unset($_SESSION['otp']);
-            unset($_SESSION['step']);
-
-            $_SESSION['success'] = "Password reset successful! Please log in.";
-            header("Location: login.php");
-            exit;
-
-        } else {
-            $_SESSION['error'] = "Something went wrong. Try again.";
-        }
-    } else {
-        $_SESSION['error'] = "Unauthorized access.";
+    if (($pErr = password_policy_error($new)) !== null) {
+        $_SESSION['error'] = $pErr;
+        redirect('forget.php');
     }
+    if (!hash_equals($new, $confirm)) {
+        $_SESSION['error'] = 'Passwords do not match.';
+        redirect('forget.php');
+    }
+
+    db_query('UPDATE users SET password = ? WHERE id = ?', [hash_password($new), (int)$pr['uid']]);
+    auth_clear_attempts('user_login', (string)$pr['email']);
+    auth_clear_attempts('pw_reset', (string)$pr['email']);
+    pr_clear();
+
+    $_SESSION['success'] = 'Password reset successful! Please log in.';
+    redirect('login.php');
 }
+
+if ($method === 'POST') {
+    redirect('forget.php');
+}
+
+$errorMsg   = auth_take_message('error');
+$successMsg = auth_take_message('success');
+$pr   = is_array($_SESSION['pr'] ?? null) ? $_SESSION['pr'] : null;
+$step = $pr['step'] ?? 'verify';
 ?>
-
-
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <?= csrf_meta() ?>
     <title>Forgot Password</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <link rel="stylesheet" href="bootstrap.min.css">
+    <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
     <style>
         body.dark-mode {
             background-color: #121212;
@@ -146,6 +255,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['reset_password'])) {
 
         .forgot-box {
             max-width: 400px;
+            width: 100%;
             margin: 80px auto;
             background: rgba(255, 255, 255, 0.9);
             padding: 25px;
@@ -171,71 +281,80 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['reset_password'])) {
 
 <body class="dark-mode d-flex flex-column vh-100">
 
-    <div class="flex-grow-1 d-flex align-items-center">
+    <div class="flex-grow-1 d-flex align-items-center px-3">
         <div class="forgot-box shadow">
             <h4 class="mb-3 text-center">Forgot Password</h4>
 
             <!-- Alerts -->
-            <?php if (isset($_SESSION['error'])): ?>
-                <div class="alert alert-danger text-center py-2"><?= htmlspecialchars($_SESSION['error']); ?></div>
-                <?php unset($_SESSION['error']); ?>
+            <?php if ($errorMsg !== null): ?>
+                <div class="alert alert-danger text-center py-2"><?= e($errorMsg) ?></div>
             <?php endif; ?>
 
-            <?php if (isset($_SESSION['success'])): ?>
-                <div class="alert alert-success text-center py-2"><?= htmlspecialchars($_SESSION['success']); ?></div>
-                <?php unset($_SESSION['success']); ?>
+            <?php if ($successMsg !== null): ?>
+                <div class="alert alert-success text-center py-2"><?= e($successMsg) ?></div>
             <?php endif; ?>
 
 
             <!-- Step 1: Verification Form -->
-            <?php if (!isset($_SESSION['step'])): ?>
+            <?php if ($step === 'verify'): ?>
                 <p class="text-center">Enter your details to verify your account.</p>
-                <form method="POST">
+                <form method="POST" action="forget.php">
+                    <?= csrf_field() ?>
                     <div class="mb-3"><input type="text" name="first_name" class="form-control"
-                            placeholder="Enter your first name" required></div>
+                            placeholder="Enter your first name" maxlength="50" required></div>
                     <div class="mb-3"><input type="email" name="email" class="form-control"
-                            placeholder="Enter your email address" required></div>
-                    <div class="mb-3"><input type="text" name="phone" class="form-control"
-                            placeholder="Enter your phone number (+91...)" required></div>
-                    <button type="submit" class="btn btn-primary w-100" name="verify_user">Verify</button>
+                            placeholder="Enter your email address" maxlength="190" autocomplete="email" required></div>
+                    <div class="mb-3"><input type="text" name="phone" class="form-control" inputmode="tel"
+                            placeholder="Your phone number (e.g. +91 9876543210)" maxlength="25"></div>
+                    <button type="submit" class="btn btn-primary w-100" name="verify_user" value="1">Verify</button>
                 </form>
             <?php endif; ?>
 
 
             <!-- Step 2: OTP Form -->
-            <?php if (isset($_SESSION['step']) && $_SESSION['step'] == "otp"): ?>
-                <p class="text-center mt-3">OTP sent to your email. Please enter it below.</p>
+            <?php if ($step === 'otp'): ?>
+                <p class="text-center mt-3">Enter the 6-digit code sent to
+                    <strong><?= e(pr_mask_email((string)$pr['email'])) ?></strong>. It is valid for 10 minutes.</p>
 
                 <!-- OTP VERIFY FORM -->
-                <form method="POST">
+                <form method="POST" action="forget.php">
+                    <?= csrf_field() ?>
                     <div class="mb-3">
-                        <input type="text" name="otp" class="form-control" placeholder="Enter OTP" required>
+                        <input type="text" name="otp" class="form-control text-center" placeholder="Enter OTP"
+                            inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
                     </div>
-                    <button class="btn btn-warning w-100 mb-2" name="verify_otp">Verify OTP</button>
+                    <button type="submit" class="btn btn-warning w-100 mb-2" name="verify_otp" value="1">Verify OTP</button>
                 </form>
 
                 <!-- RESEND OTP FORM -->
-                <form method="POST">
-                    <button class="btn btn-secondary w-100 mb-2" name="resend_otp">Resend OTP</button>
+                <form method="POST" action="forget.php">
+                    <?= csrf_field() ?>
+                    <button type="submit" class="btn btn-secondary w-100 mb-2" name="resend_otp" value="1">Resend OTP</button>
                 </form>
 
                 <!-- BACK BUTTON FORM -->
-                <form method="POST">
-                    <button class="btn btn-dark w-100" name="back_step">Back</button>
+                <form method="POST" action="forget.php">
+                    <?= csrf_field() ?>
+                    <button type="submit" class="btn btn-dark w-100" name="back_step" value="1">Back</button>
                 </form>
             <?php endif; ?>
 
 
-
             <!-- Step 3: Reset Password Form -->
-            <?php if (isset($_SESSION['step']) && $_SESSION['step'] == "reset"): ?>
-                <p class="text-center mt-3">Hello, <?= htmlspecialchars($_SESSION['verified_name']); ?>! Set your new
-                    password.</p>
+            <?php if ($step === 'reset'): ?>
+                <p class="text-center mt-3">Hello, <?= e($pr['name'] ?? '') ?>! Set your new password.</p>
 
-                <form method="POST">
+                <form method="POST" action="forget.php">
+                    <?= csrf_field() ?>
                     <div class="mb-3"><input type="password" name="new_password" class="form-control"
-                            placeholder="Enter new password" required></div>
-                    <button class="btn btn-success w-100" name="reset_password">Reset Password</button>
+                            placeholder="Enter new password" minlength="8" maxlength="72" autocomplete="new-password"
+                            required>
+                        <div class="form-text" style="color:#adb5bd;">At least 8 characters, with letters and numbers.</div>
+                    </div>
+                    <div class="mb-3"><input type="password" name="confirm_password" class="form-control"
+                            placeholder="Confirm new password" minlength="8" maxlength="72" autocomplete="new-password"
+                            required></div>
+                    <button type="submit" class="btn btn-success w-100" name="reset_password" value="1">Reset Password</button>
                 </form>
             <?php endif; ?>
 

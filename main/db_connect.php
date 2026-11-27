@@ -1,12 +1,3 @@
 <?php
-$host = "localhost";     // MySQL host
-$user = "root";          // default user in XAMPP
-$pass = "";              // default password is empty
-$db   = "";  // your database name
-
-$conn = new mysqli($host, $user, $pass, $db);
-
-if ($conn->connect_error) {
-    die("Connection failed: " . $conn->connect_error);
-}
-?>
+// Backwards-compatible include: everything (config, session, $conn, helpers) lives in app.php.
+require_once __DIR__ . '/app.php';

@@ -1,75 +1,112 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-if (!isset($_SESSION['user_id'])) {
-    header("Location: login.php");
-    exit;
-}
-$logged_user_id = $_SESSION['user_id'];
-$logged_user_email = $_SESSION['email'];
+$logged_user_id = require_login();
+csrf_protect_post();
 
+// Users whose account is not usable are never listed.
+const SEARCH_HIDDEN_STATUS_SQL = "(u.status IS NULL OR u.status NOT IN ('blocked','suspended','banned','deleted'))";
 
-// AJAX handling (search + follow/unfollow)
+// ---------------------------------------------------------------- AJAX: search / suggestions
+// GET search.php?ajax=1&q=term  ->  [{id, first_name, last_name, profile_pic, is_following}]
 if (isset($_GET['ajax'])) {
-  $search = isset($_GET['q']) ? trim($_GET['q']) : '';
+    $search = isset($_GET['q']) && is_string($_GET['q']) ? mb_substr(trim($_GET['q']), 0, 60) : '';
 
-  $query = "SELECT id, first_name, last_name, email FROM users WHERE id != ?";
-  if ($search !== '') {
-    $query .= " AND (first_name LIKE ? OR last_name LIKE ? OR email LIKE ?)";
-    $stmt = $conn->prepare($query);
-    $like = "%" . $search . "%";
-    $stmt->bind_param("isss", $logged_user_id, $like, $like, $like);
-  } else {
-    $query .= " ORDER BY RAND() LIMIT 5";
-    $stmt = $conn->prepare($query);
-    $stmt->bind_param("i", $logged_user_id);
-  }
+    $base = "SELECT u.id, u.first_name, u.last_name, up.profile_pic,
+                    (f.follower_id IS NOT NULL) AS is_following
+               FROM users u
+               LEFT JOIN user_profiles up ON up.user_id = u.id
+               LEFT JOIN followers f ON f.following_id = u.id AND f.follower_id = ?
+              WHERE u.id <> ? AND " . SEARCH_HIDDEN_STATUS_SQL;
 
-  $stmt->execute();
-  $result = $stmt->get_result();
-  $users = [];
+    if ($search !== '') {
+        if (!rate_limit('user_search', 60, 60)) {
+            json_response(['success' => false, 'error' => 'Too many searches. Please wait a moment.'], 429);
+        }
+        // Escape LIKE wildcards so "%" or "_" do not match everything.
+        $like = '%' . addcslashes($search, '\\%_') . '%';
+        $rows = db_all(
+            $base . " AND (u.first_name LIKE ? OR u.last_name LIKE ? OR CONCAT_WS(' ', u.first_name, u.last_name) LIKE ?)
+                      ORDER BY u.first_name, u.last_name
+                      LIMIT 20",
+            [$logged_user_id, $logged_user_id, $like, $like, $like]
+        );
+    } else {
+        // Suggestions: people you don't follow yet, skipping private accounts.
+        $rows = db_all(
+            $base . " AND f.follower_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM settings s WHERE s.user_id = u.id AND s.privacy_mode = 'private')
+                      ORDER BY RAND()
+                      LIMIT 5",
+            [$logged_user_id, $logged_user_id]
+        );
+    }
 
-  while ($row = $result->fetch_assoc()) {
-    // check follow status
-    $check = $conn->prepare("SELECT 1 FROM followers WHERE follower_id=? AND following_id=?");
-    $check->bind_param("ii", $logged_user_id, $row['id']);
-    $check->execute();
-    $check->store_result();
-    $row['is_following'] = $check->num_rows > 0;
-    $check->close();
-    $users[] = $row;
-  }
-
-  header('Content-Type: application/json');
-  echo json_encode($users);
-  exit;
+    $users = [];
+    foreach ($rows as $r) {
+        $users[] = [
+            'id'           => (int)$r['id'],
+            'first_name'   => (string)$r['first_name'],
+            'last_name'    => (string)($r['last_name'] ?? ''),
+            'profile_pic'  => avatar_url($r['profile_pic'] ?? null),
+            'is_following' => (bool)$r['is_following'],
+        ];
+    }
+    json_response($users);
 }
 
-// Follow/unfollow request
-if (isset($_POST['follow_action'])) {
-  include 'notify.php';
-  $target_id = intval($_POST['user_id']);
+// ---------------------------------------------------------------- AJAX: follow / unfollow toggle
+// POST follow_action=1&user_id=ID (+ CSRF) -> {success:true, status:'followed'|'unfollowed'}
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && isset($_POST['follow_action'])) {
+    $target_id = post_int('user_id');
 
-  $stmt = $conn->prepare("SELECT * FROM followers WHERE follower_id=? AND following_id=?");
-  $stmt->bind_param("ii", $logged_user_id, $target_id);
-  $stmt->execute();
-  $res = $stmt->get_result();
+    if ($target_id <= 0 || $target_id === $logged_user_id) {
+        json_response(['success' => false, 'error' => 'Invalid user.'], 400);
+    }
+    if (!rate_limit('follow_toggle', 60, 60)) {
+        json_response(['success' => false, 'error' => 'Too many requests. Please slow down.'], 429);
+    }
 
-  if ($res->num_rows > 0) {
-    // Unfollow
-    $conn->query("DELETE FROM followers WHERE follower_id=$logged_user_id AND following_id=$target_id");
-    echo "unfollowed";
-  } else {
-    // Follow
-    $conn->query("INSERT INTO followers (follower_id, following_id) VALUES ($logged_user_id, $target_id)");
+    $target = db_one("SELECT u.id FROM users u WHERE u.id = ? AND " . SEARCH_HIDDEN_STATUS_SQL, [$target_id]);
+    if (!$target) {
+        json_response(['success' => false, 'error' => 'User not found.'], 404);
+    }
 
-    // Add notification for that user
-    addNotification($target_id, $logged_user_id, 'follow', NULL, 'started following you');
+    $existing = db_one("SELECT 1 AS x FROM followers WHERE follower_id = ? AND following_id = ? LIMIT 1", [$logged_user_id, $target_id]);
 
-    echo "followed";
-  }
-  exit;
+    if ($existing) {
+        db_query("DELETE FROM followers WHERE follower_id = ? AND following_id = ?", [$logged_user_id, $target_id]);
+        include_once __DIR__ . '/notify.php';
+        if (function_exists('removeNotification')) {
+            removeNotification($target_id, $logged_user_id, 'follow', null);
+        }
+        json_response(['success' => true, 'status' => 'unfollowed']);
+    }
+
+    // Insert only if not already present (guards against double clicks / races).
+    $stmt = db_query(
+        "INSERT INTO followers (follower_id, following_id)
+         SELECT ?, ? FROM DUAL
+          WHERE NOT EXISTS (SELECT 1 FROM followers WHERE follower_id = ? AND following_id = ?)",
+        [$logged_user_id, $target_id, $logged_user_id, $target_id]
+    );
+
+    if ($stmt instanceof mysqli_stmt && $stmt->affected_rows > 0) {
+        include_once __DIR__ . '/notify.php';
+        if (function_exists('addNotification')) {
+            try {
+                addNotification($target_id, $logged_user_id, 'follow', null, 'started following you');
+            } catch (Throwable $ex) {
+                error_log('[SocialFlow] follow notification failed: ' . $ex->getMessage());
+            }
+        }
+    }
+    json_response(['success' => true, 'status' => 'followed']);
+}
+
+// Any other POST is not a known action: answer with JSON instead of the HTML page.
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    json_response(['success' => false, 'error' => 'Unknown action.'], 400);
 }
 ?>
 <!DOCTYPE html>
@@ -78,16 +115,31 @@ if (isset($_POST['follow_action'])) {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title> Search </title>
-
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  <title>Search</title>
+  <?= csrf_meta() ?>
+  <link rel="stylesheet" href="bootstrap.min.css">
   <link rel="stylesheet" href="bootstrap-icons.css">
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-   <link rel="stylesheet" href="bootstrap.min.css">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="jquery-3.7.1.min.js"></script>
-    <script src="bootstrap.bundle.min.js"></script>
+  <script src="jquery-3.7.1.min.js"></script>
+  <script src="bootstrap.bundle.min.js"></script>
+  <?= csrf_script() ?>
   <style>
+    .user-avatar {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      object-fit: cover;
+    }
+
+    body.dark-mode {
+      --card-bg: #111827;
+      --input-bg: #111827;
+      --input-border: #374151;
+      --btn-primary-bg: #6d28d9;
+      --btn-primary-text: #fff;
+      --btn-secondary-bg: #4b5563;
+      --btn-secondary-text: #fff;
+    }
+
     @font-face {
       font-family: "bootstrap-icons";
       src: url("./bootstrap-icons.woff2") format("woff2"),
@@ -319,7 +371,7 @@ if (isset($_POST['follow_action'])) {
         <p>SocialFlow</p>
       </div>
       <nav class="menu">
-        <a href="login.php" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
+        <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
             class="text">Logout</span> </a>
         <a href="feed.php"><i class="bi bi-houses" aria-hidden="true"></i><span class="text">Feed</span></a>
         <a href="post.php"><i class="bi bi-plus-circle" aria-hidden="true"></i><span class="text">Posts</span></a>
@@ -347,7 +399,7 @@ if (isset($_POST['follow_action'])) {
           style="display:none;">0</span>
       </button>
       <div class="search-box">
-        <input type="text" id="searchUser" placeholder="Search users...">
+        <input type="search" id="searchUser" placeholder="Search users by name..." maxlength="60" autocomplete="off">
       </div>
 
       <div class="container mt-3 users" id="userList">
@@ -370,95 +422,168 @@ if (isset($_POST['follow_action'])) {
     // Dark mode toggle
     function toggleDarkMode() {
       document.body.classList.toggle('dark-mode');
-      // Save preference
-      if (document.body.classList.contains('dark-mode')) {
-        localStorage.setItem('theme', 'dark');
-      } else {
-        localStorage.setItem('theme', 'light');
-      }
+      try {
+        localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+      } catch (e) {}
     }
 
     // Load saved theme
     window.onload = function () {
-      if (localStorage.getItem('theme') === 'dark') {
-        document.body.classList.add('dark-mode');
-      }
+      try {
+        if (localStorage.getItem('theme') === 'dark') {
+          document.body.classList.add('dark-mode');
+        }
+      } catch (e) {}
+    }
+
+    // Parse JSON safely (InfinityFree's anti-bot page can return HTML instead of JSON).
+    function readJson(res) {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.indexOf('application/json') === -1) throw new Error('Unexpected response');
+      return res.json();
     }
 
     const userList = document.getElementById("userList");
     const searchInput = document.getElementById("searchUser");
+    let searchController = null;
 
-    function loadUsers(query = "") {
-      fetch(`search.php?ajax=1&q=${encodeURIComponent(query)}`)
-        .then(res => res.json())
-        .then(users => {
-          userList.innerHTML = `<h5>${query ? "Search Results" : "Suggested Users"}</h5>`;
-          if (users.length === 0) {
-            userList.innerHTML += `<p>No users found.</p>`;
-            return;
-          }
-          users.forEach(u => {
-            userList.innerHTML += `
-          <div class="card p-3">
-            <div class="d-flex justify-content-between align-items-center">
-              <div><b>@${u.first_name} ${u.last_name ?? ""}</b><br><small>${u.email}</small></div>
-              <button class="btn btn-sm ${u.is_following ? 'btn-secondary' : 'btn-primary'} follow-btn" data-id="${u.id}">
-                ${u.is_following ? 'Following' : 'Follow'}
-              </button>
-            </div>
-          </div>
-        `;
-          });
-          attachFollowButtons();
-        });
+    function setMessage(text) {
+      const p = document.createElement('p');
+      p.textContent = text;
+      userList.appendChild(p);
     }
 
-    function attachFollowButtons() {
-      document.querySelectorAll(".follow-btn").forEach(btn => {
-        btn.addEventListener("click", function () {
-          const id = this.dataset.id;
-          fetch("search.php", {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: `follow_action=1&user_id=${id}`
-          })
-            .then(res => res.text())
-            .then(resp => {
-              if (resp === "followed") {
-                this.classList.remove("btn-primary");
-                this.classList.add("btn-secondary");
-                this.textContent = "Following";
-              } else {
-                this.classList.remove("btn-secondary");
-                this.classList.add("btn-primary");
-                this.textContent = "Follow";
-              }
-            });
-        });
+    function renderUsers(users, query) {
+      userList.textContent = '';
+      const h = document.createElement('h5');
+      h.textContent = query ? 'Search Results' : 'Suggested Users';
+      userList.appendChild(h);
+
+      if (!Array.isArray(users) || users.length === 0) {
+        setMessage(query ? 'No users found.' : 'No suggestions right now.');
+        return;
+      }
+
+      users.forEach(u => {
+        const card = document.createElement('div');
+        card.className = 'card p-3';
+
+        const row = document.createElement('div');
+        row.className = 'd-flex justify-content-between align-items-center gap-2';
+
+        const left = document.createElement('div');
+        left.className = 'd-flex align-items-center gap-2';
+        const img = document.createElement('img');
+        img.className = 'user-avatar';
+        img.src = u.profile_pic;
+        img.alt = '';
+        const name = document.createElement('b');
+        name.textContent = '@' + (u.first_name + ' ' + (u.last_name || '')).trim();
+        left.append(img, name);
+
+        const actions = document.createElement('div');
+        actions.className = 'd-flex gap-2';
+        const msg = document.createElement('a');
+        msg.className = 'btn btn-sm btn-outline-secondary';
+        msg.href = 'messages.php?user=' + encodeURIComponent(u.id);
+        msg.title = 'Send message';
+        msg.innerHTML = '<i class="bi bi-chat"></i>';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-sm follow-btn ' + (u.is_following ? 'btn-secondary' : 'btn-primary');
+        btn.dataset.id = String(u.id);
+        btn.textContent = u.is_following ? 'Following' : 'Follow';
+        btn.addEventListener('click', () => toggleFollow(btn));
+
+        actions.append(msg, btn);
+        row.append(left, actions);
+        card.appendChild(row);
+        userList.appendChild(card);
       });
     }
 
+    function loadUsers(query = "") {
+      if (searchController) searchController.abort();
+      searchController = new AbortController();
+      fetch('search.php?ajax=1&q=' + encodeURIComponent(query), {
+        headers: { 'Accept': 'application/json' },
+        signal: searchController.signal
+      })
+        .then(readJson)
+        .then(data => {
+          if (data && data.success === false) {
+            userList.textContent = '';
+            setMessage(data.error || 'Search failed.');
+            return;
+          }
+          renderUsers(data, query);
+        })
+        .catch(err => {
+          if (err.name === 'AbortError') return;
+          userList.textContent = '';
+          setMessage('Could not load users. Please refresh the page.');
+        });
+    }
+
+    function toggleFollow(btn) {
+      btn.disabled = true;
+      const body = new URLSearchParams({ follow_action: '1', user_id: btn.dataset.id });
+      fetch('search.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json' },
+        body: body.toString()
+      })
+        .then(readJson)
+        .then(resp => {
+          if (!resp.success) {
+            alert(resp.error || 'Action failed.');
+            return;
+          }
+          const following = resp.status === 'followed';
+          btn.classList.toggle('btn-secondary', following);
+          btn.classList.toggle('btn-primary', !following);
+          btn.textContent = following ? 'Following' : 'Follow';
+        })
+        .catch(() => alert('Network error. Please try again.'))
+        .finally(() => { btn.disabled = false; });
+    }
+
     loadUsers();
-    searchInput.addEventListener("keyup", e => loadUsers(e.target.value.trim()));
+
+    // Debounce search so we don't hit the server on every keystroke.
+    let searchTimer = null;
+    searchInput.addEventListener('input', e => {
+      clearTimeout(searchTimer);
+      const q = e.target.value.trim();
+      searchTimer = setTimeout(() => loadUsers(q), 300);
+    });
   </script>
   <script>
-    // 🔔 Fetch notification count every 5s
+    // Notification badge: poll every 60s, only while the tab is visible.
     function loadNotificationCount() {
-      fetch('notifications.php?count=1')
-        .then(res => res.json())
+      if (document.hidden) return;
+      fetch('notifications.php?count=1', { headers: { 'Accept': 'application/json' } })
+        .then(res => {
+          const ct = res.headers.get('content-type') || '';
+          if (ct.indexOf('application/json') === -1) throw new Error('bad response');
+          return res.json();
+        })
         .then(data => {
           const badge = document.getElementById('notifCount');
-          if (data.unread > 0) {
-            badge.textContent = data.unread;
+          const n = parseInt(data.unread, 10) || 0;
+          if (n > 0) {
+            badge.textContent = n > 99 ? '99+' : String(n);
             badge.style.display = 'inline';
           } else {
             badge.style.display = 'none';
           }
-        });
+        })
+        .catch(() => {});
     }
 
-    // Auto-refresh count
-    setInterval(loadNotificationCount, 5000);
+    setInterval(loadNotificationCount, 60000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadNotificationCount(); });
     loadNotificationCount();
   </script>
 

@@ -1,248 +1,354 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-if (!isset($_SESSION['user_id'])) {
-  header("Location: login.php");
-  exit;
+$user_id = require_login();
+csrf_protect_post();
+
+// ===================== ALLOWED VALUES =====================
+const SETTING_PRIVACY   = ['public', 'private'];
+const SETTING_SHARE     = ['facebook', 'whatsapp', 'twitter', 'linkedin'];
+const SETTING_LANGUAGE  = ['en', 'es', 'hn'];
+const SETTING_HOURS     = [1, 2, 4, 6, 8, 12];
+const SETTING_COUNTRY   = ['+91', '+1', '+44', '+971', '+61', '+81', '+49', '+33'];
+const EMAIL_OTP_TTL     = 900;   // 15 minutes
+const EMAIL_OTP_TRIES   = 5;
+
+// ===================== FETCH USER INFO (by id) =====================
+$user = db_one(
+    "SELECT id, first_name, last_name, email, status, password, phone, login_type FROM users WHERE id = ? LIMIT 1",
+    [$user_id]
+);
+if (!$user) {
+    logout_all();
+    redirect('login.php');
 }
 
-$logged_user_id = (int) $_SESSION['user_id'];
-$user_email = mysqli_real_escape_string($conn, $_SESSION['email']);
-$message = "";
+$suspended    = ($user['status'] === 'suspended');
+$is_google    = (($user['login_type'] ?? '') === 'google');
+$has_password = ($user['password'] ?? '') !== '';
 
-// ===================== FETCH USER INFO =====================
-$sql = "SELECT id, first_name, last_name, email, status FROM users WHERE email='$user_email' LIMIT 1";
-$res = mysqli_query($conn, $sql);
-
-if (!$res || mysqli_num_rows($res) == 0) {
-  die("User not found.");
+/** Check the user's current password (also upgrades legacy plaintext rows to a hash). */
+function settings_check_password(array $user, string $plain): bool
+{
+    if ($plain === '') return false;
+    return verify_password_and_upgrade($plain, $user['password'] ?? '', 'users', (int)$user['id']);
 }
 
-$user = mysqli_fetch_assoc($res);
-
-$user_id = (int) $user['id'];
-$status = $user['status'];
-
-if ($status === 'blocked') {
-  session_destroy();
-  echo "<script>
-            alert('Your account has been blocked by the admin.');
-            window.location.href='login.php';
-          </script>";
-  exit;
+/** Does a table exist in the current database? (used for cleanup of optional tables) */
+function settings_table_exists(string $table): bool
+{
+    static $cache = [];
+    if (!array_key_exists($table, $cache)) {
+        $cache[$table] = (bool)db_one(
+            "SELECT 1 AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = ? LIMIT 1",
+            [$table]
+        );
+    }
+    return $cache[$table];
 }
 
-$suspended = ($status === 'suspended');
+function settings_done(string $type, string $msg): void
+{
+    flash($type === 'success' ? 'settings_success' : 'settings_error', $msg);
+    redirect('setting.php');
+}
 
 // ===================== FETCH / CREATE SETTINGS =====================
-$sql = "SELECT * FROM settings WHERE user_id=$user_id LIMIT 1";
-$settings_res = mysqli_query($conn, $sql);
-$settings = mysqli_fetch_assoc($settings_res);
-
+$settings = db_one("SELECT * FROM settings WHERE user_id = ? LIMIT 1", [$user_id]);
 if (!$settings) {
-  // Create default settings
-  $sql = "INSERT INTO settings (user_id, notifications_enabled, privacy_mode, share_platform, language, auto_logout_timer)
-            VALUES ($user_id, 1, 'public', 'none', 'English', 8)";
-  mysqli_query($conn, $sql);
-
-  // Re-fetch settings
-  $sql = "SELECT * FROM settings WHERE user_id=$user_id LIMIT 1";
-  $settings_res = mysqli_query($conn, $sql);
-  $settings = mysqli_fetch_assoc($settings_res);
+    db_query(
+        "INSERT INTO settings (user_id, notifications_enabled, privacy_mode, share_platform, language, auto_logout_timer)
+         VALUES (?, 1, 'public', 'facebook', 'en', 8)",
+        [$user_id]
+    );
+    $settings = db_one("SELECT * FROM settings WHERE user_id = ? LIMIT 1", [$user_id]) ?? [];
 }
 
-// ===================== BACKEND AUTO-LOGOUT LOGIC =====================
-if (isset($_SESSION['LAST_ACTIVITY'])) {
-  $timeout_duration = (isset($settings['auto_logout_timer']) && $settings['auto_logout_timer'] > 0)
-    ? (int) $settings['auto_logout_timer'] * 3600
-    : 1800; // default 30 min
+// Normalise legacy / unexpected values so the form always pre-selects something valid.
+$legacyLang = ['english' => 'en', 'spanish' => 'es', 'hindi' => 'hn'];
+$cur_lang = strtolower((string)($settings['language'] ?? 'en'));
+$cur_lang = $legacyLang[$cur_lang] ?? $cur_lang;
+if (!in_array($cur_lang, SETTING_LANGUAGE, true)) $cur_lang = 'en';
 
-  if (time() - $_SESSION['LAST_ACTIVITY'] > $timeout_duration) {
-    session_unset();
-    session_destroy();
-    header("Location: login.php?timeout=1");
-    exit;
-  }
-}
-$_SESSION['LAST_ACTIVITY'] = time();
+$cur_privacy = in_array($settings['privacy_mode'] ?? '', SETTING_PRIVACY, true) ? $settings['privacy_mode'] : 'public';
+$cur_share   = in_array($settings['share_platform'] ?? '', SETTING_SHARE, true) ? $settings['share_platform'] : 'facebook';
+$cur_notify  = !empty($settings['notifications_enabled']);
 
-// ===================== CHANGE PASSWORD =====================
-if (isset($_POST['update_password'])) {
-  if ($suspended) {
-    echo "<script>alert('Your account is suspended. You cannot update the password.'); window.location.href='setting.php';</script>";
-    exit;
-  }
-
-  $new_password = $_POST['new_password'];
-
-  if (strlen($new_password) < 3) {
-    $message = "Password must be at least 3 characters long.";
-  } else {
-    $new_password_esc = mysqli_real_escape_string($conn, $new_password);
-    $sql = "UPDATE users SET password='$new_password_esc' WHERE id=$user_id";
-
-    if (mysqli_query($conn, $sql)) {
-      $message = "Password updated successfully!";
-    } else {
-      $message = "Error updating password!";
-    }
-  }
-}
-
-// ===================== DELETE ACCOUNT =====================
-if (isset($_POST['delete_account'])) {
-  if ($suspended) {
-    echo "<script>alert('Your account is suspended. You cannot delete your account.'); window.location.href='setting.php';</script>";
-    exit;
-  }
-
-  // Delete settings
-  $sql = "DELETE FROM settings WHERE user_id=$user_id";
-  mysqli_query($conn, $sql);
-
-  // Delete user
-  $sql = "DELETE FROM users WHERE id=$user_id";
-  if (mysqli_query($conn, $sql)) {
-    session_destroy();
-    echo "<script>alert('Account deleted successfully!'); window.location='login.php';</script>";
-    exit;
-  } else {
-    $message = "Error deleting account!";
-  }
-}
-
-// ===================== AUTO-LOGOUT VARS =====================
-$auto_logout_hours = (isset($settings['auto_logout_timer']) && $settings['auto_logout_timer'] > 0)
-  ? (int) $settings['auto_logout_timer']
-  : 8;
-
+$auto_logout_hours   = (int)($settings['auto_logout_timer'] ?? 8);
 $auto_logout_enabled = $auto_logout_hours > 0;
-
-// ===================== SAVE SETTINGS =====================
-if (isset($_POST['save_settings'])) {
-  if ($suspended) {
-    echo "<script>alert('Your account is suspended. You cannot update settings.'); window.location.href='setting.php';</script>";
-    exit;
-  }
-
-  $notifications = isset($_POST['notifications']) ? 1 : 0;
-  $privacy = mysqli_real_escape_string($conn, $_POST['privacy_mode']);
-  $share_platform = mysqli_real_escape_string($conn, $_POST['share_platform']);
-  $language = mysqli_real_escape_string($conn, $_POST['language']);
-  $auto_logout_timer = (isset($_POST['auto_logout_timer']) && (int) $_POST['auto_logout_timer'] > 0)
-    ? (int) $_POST['auto_logout_timer']
-    : 0;
-
-  $sql = "UPDATE settings 
-            SET notifications_enabled=$notifications,
-                privacy_mode='$privacy',
-                share_platform='$share_platform',
-                language='$language',
-                auto_logout_timer=$auto_logout_timer,
-                updated_at=NOW()
-            WHERE user_id=$user_id";
-
-  if (mysqli_query($conn, $sql)) {
-    $message = "Settings saved successfully!";
-    $settings['notifications_enabled'] = $notifications;
-    $settings['privacy_mode'] = $privacy;
-    $settings['share_platform'] = $share_platform;
-    $settings['language'] = $language;
-    $settings['auto_logout_timer'] = $auto_logout_timer;
-    $auto_logout_hours = $auto_logout_timer;
-    $auto_logout_enabled = $auto_logout_timer > 0;
-  } else {
-    $message = "Error saving settings!";
-  }
+if (!in_array($auto_logout_hours, SETTING_HOURS, true)) {
+    $auto_logout_hours = 8; // value shown in the select when disabled / unexpected
 }
 
-// ===================== CHANGE PHONE NUMBER =====================
-if (isset($_POST['update_phone'])) {
-  if ($suspended) {
-    echo "<script>alert('Your account is suspended. You cannot change phone number.'); window.location.href='setting.php';</script>";
-    exit;
-  }
+// ===================== POST HANDLERS (Post/Redirect/Get) =====================
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
 
-  $country_code = mysqli_real_escape_string($conn, $_POST['country_code']);
-  $new_phone = mysqli_real_escape_string($conn, $_POST['new_phone']);
-  $full_phone = $country_code . $new_phone;
-  $password = mysqli_real_escape_string($conn, $_POST['confirm_password']);
-
-  // Get current password
-  $sql = "SELECT password FROM users WHERE id=$user_id LIMIT 1";
-  $res = mysqli_query($conn, $sql);
-  $row = mysqli_fetch_assoc($res);
-  $current_password = $row ? $row['password'] : '';
-
-  if ($password !== $current_password) {
-    $message = "Incorrect password. Please try again.";
-  } elseif (!preg_match('/^[0-9]{7,15}$/', $new_phone)) {
-    $message = "Invalid phone number format.";
-  } else {
-    $sql = "UPDATE users SET phone='$full_phone' WHERE id=$user_id limit 1";
-    if (mysqli_query($conn, $sql)) {
-      $message = "Phone number updated successfully!";
-    } else {
-      $message = "Error updating phone number!";
+    if ($suspended) {
+        settings_done('error', 'Your account is suspended. You cannot change settings.');
     }
-  }
-}
 
-if (isset($_POST['update_email'])) {
+    // ---------- CHANGE PASSWORD ----------
+    if (isset($_POST['update_password'])) {
+        $current = (string)($_POST['current_password'] ?? '');
+        $new     = (string)($_POST['new_password'] ?? '');
+        $confirm = (string)($_POST['confirm_new_password'] ?? '');
 
-  if ($suspended) {
-    echo "<script>alert('Your account is suspended. You cannot change email.'); window.location.href='setting.php';</script>";
-    exit;
-  }
-
-  // ⭐ Prevent Google login users from changing email
-  $sql = "SELECT login_type FROM users WHERE id=$user_id LIMIT 1";
-  $res = mysqli_query($conn, $sql);
-  $row = mysqli_fetch_assoc($res);
-
-  if ($row && $row['login_type'] === 'google') {
-    $message = "This email is connected with your Google account and cannot be changed.";
-  } else {
-
-    $new_email = mysqli_real_escape_string($conn, $_POST['new_email']);
-    $password = mysqli_real_escape_string($conn, $_POST['confirm_password_email']);
-
-    // Check if email exists in another account
-    $sql = "SELECT id FROM users WHERE email='$new_email' AND id!=$user_id LIMIT 1";
-    $res = mysqli_query($conn, $sql);
-
-    if ($res && mysqli_num_rows($res) > 0) {
-      $message = "This email is already registered with another account.";
-    } else {
-
-      // Get current password
-      $sql = "SELECT password FROM users WHERE id=$user_id LIMIT 1";
-      $res = mysqli_query($conn, $sql);
-      $row = mysqli_fetch_assoc($res);
-      $current_password = $row ? $row['password'] : '';
-
-      if ($password !== $current_password) {
-        $message = "Incorrect password. Please try again.";
-      } elseif (!filter_var($new_email, FILTER_VALIDATE_EMAIL)) {
-        $message = "Invalid email format.";
-      } else {
-
-        // Update email
-        $sql = "UPDATE users SET email='$new_email' WHERE id=$user_id";
-        if (mysqli_query($conn, $sql)) {
-          $message = "Email updated successfully! Please log in again.";
-          session_destroy();
-          header("Location: login.php");
-          exit;
-        } else {
-          $message = "Error updating email!";
+        if (!rate_limit('settings_password', 5, 900)) {
+            settings_done('error', 'Too many attempts. Please try again in 15 minutes.');
+        }
+        if ($has_password && !settings_check_password($user, $current)) {
+            settings_done('error', 'Your current password is incorrect.');
+        }
+        if ($new !== $confirm) {
+            settings_done('error', 'The new passwords do not match.');
+        }
+        if ($err = password_policy_error($new)) {
+            settings_done('error', $err);
         }
 
-      }
+        db_query("UPDATE users SET password = ? WHERE id = ?", [hash_password($new), $user_id]);
+        session_regenerate_id(true);
+        password_session_sync('users', $user_id); // keeps this session; all other sessions are logged out
+        settings_done('success', 'Password updated successfully!');
     }
-  }
+
+    // ---------- SAVE SETTINGS ----------
+    if (isset($_POST['save_settings'])) {
+        $notifications = isset($_POST['notifications']) ? 1 : 0;
+        $privacy  = (string)($_POST['privacy_mode'] ?? '');
+        $share    = (string)($_POST['share_platform'] ?? '');
+        $language = (string)($_POST['language'] ?? '');
+        $hours    = post_int('auto_logout_timer', 8);
+        $enabled  = isset($_POST['auto_logout_enabled']);
+
+        if (!in_array($privacy, SETTING_PRIVACY, true)
+            || !in_array($share, SETTING_SHARE, true)
+            || !in_array($language, SETTING_LANGUAGE, true)
+            || ($enabled && !in_array($hours, SETTING_HOURS, true))) {
+            settings_done('error', 'Invalid settings value.');
+        }
+        $timer = $enabled ? $hours : 0;
+
+        db_query(
+            "UPDATE settings
+                SET notifications_enabled = ?, privacy_mode = ?, share_platform = ?, language = ?,
+                    auto_logout_timer = ?, updated_at = NOW()
+              WHERE user_id = ?",
+            [$notifications, $privacy, $share, $language, $timer, $user_id]
+        );
+        settings_done('success', 'Settings saved successfully!');
+    }
+
+    // ---------- DELETE ACCOUNT ----------
+    if (isset($_POST['delete_account'])) {
+        if ($has_password) {
+            if (!rate_limit('settings_delete', 5, 900)) {
+                settings_done('error', 'Too many attempts. Please try again in 15 minutes.');
+            }
+            if (!settings_check_password($user, (string)($_POST['delete_password'] ?? ''))) {
+                settings_done('error', 'Incorrect password. Your account was not deleted.');
+            }
+        } elseif (trim((string)($_POST['delete_confirm'] ?? '')) !== 'DELETE') {
+            settings_done('error', 'Type DELETE to confirm account deletion.');
+        }
+
+        // Collect files to remove after the DB transaction succeeds.
+        $files = [];
+        $pic = db_one("SELECT profile_pic FROM user_profiles WHERE user_id = ?", [$user_id]);
+        if ($pic && $pic['profile_pic']) $files[] = $pic['profile_pic'];
+        if (settings_table_exists('posts')) {
+            // SELECT * so this works whether or not the newer media_path column exists.
+            foreach (db_all("SELECT * FROM posts WHERE user_id = ?", [$user_id]) as $p) {
+                $pos = strpos((string)($p['content'] ?? ''), '||MEDIA||');
+                if ($pos !== false) $files[] = trim(substr((string)$p['content'], $pos + 9));
+                if (!empty($p['media_path'])) $files[] = (string)$p['media_path'];
+            }
+        }
+
+        $hasPosts = settings_table_exists('posts');
+        $ownPosts = "SELECT id FROM (SELECT id FROM posts WHERE user_id = ?) own_posts";
+        $steps = [
+            ['post_likes',    "DELETE FROM post_likes WHERE user_id = ?" . ($hasPosts ? " OR post_id IN ($ownPosts)" : ''), $hasPosts ? 2 : 1],
+            ['post_comments', "DELETE FROM post_comments WHERE user_id = ?" . ($hasPosts ? " OR post_id IN ($ownPosts)" : ''), $hasPosts ? 2 : 1],
+            ['notifications', "DELETE FROM notifications WHERE receiver_id = ? OR sender_id = ?", 2],
+            ['posts',         "DELETE FROM posts WHERE user_id = ?", 1],
+            ['followers',     "DELETE FROM followers WHERE follower_id = ? OR following_id = ?", 2],
+            ['messages',      "DELETE FROM messages WHERE sender_id = ? OR receiver_id = ?", 2],
+            ['user_profiles', "DELETE FROM user_profiles WHERE user_id = ?", 1],
+            ['settings',      "DELETE FROM settings WHERE user_id = ?", 1],
+            ['password_resets', "DELETE FROM password_resets WHERE user_id = ?", 1],
+            // Keep the review text for admins but unlink it from the person (FK also sets user_id NULL).
+            ['feedback',      "UPDATE feedback SET user_id = NULL, email = '' WHERE user_id = ?", 1],
+            ['users',         "DELETE FROM users WHERE id = ?", 1],
+        ];
+
+        $conn->begin_transaction();
+        try {
+            foreach ($steps as [$table, $sql, $n]) {
+                if ($table !== 'users' && !settings_table_exists($table)) continue;
+                db_query($sql, array_fill(0, $n, $user_id));
+            }
+            $conn->commit();
+        } catch (Throwable $ex) {
+            $conn->rollback();
+            error_log('[SocialFlow] account delete failed for user ' . $user_id . ': ' . $ex->getMessage());
+            settings_done('error', 'Could not delete your account right now. Please try again later.');
+        }
+
+        foreach ($files as $f) {
+            delete_upload($f);
+        }
+
+        logout_all();
+        session_start();
+        $_SESSION['success'] = 'Your account has been deleted.';
+        redirect('login.php');
+    }
+
+    // ---------- CHANGE PHONE NUMBER ----------
+    if (isset($_POST['update_phone'])) {
+        $country_code = (string)($_POST['country_code'] ?? '');
+        $new_phone    = preg_replace('/\s+/', '', (string)($_POST['new_phone'] ?? ''));
+
+        if (!in_array($country_code, SETTING_COUNTRY, true)) {
+            settings_done('error', 'Please choose a valid country code.');
+        }
+        if (!preg_match('/^[0-9]{7,15}$/', $new_phone)) {
+            settings_done('error', 'Invalid phone number format (7-15 digits).');
+        }
+        if ($has_password) {
+            if (!rate_limit('settings_phone', 5, 900)) {
+                settings_done('error', 'Too many attempts. Please try again in 15 minutes.');
+            }
+            if (!settings_check_password($user, (string)($_POST['confirm_password'] ?? ''))) {
+                settings_done('error', 'Incorrect password. Please try again.');
+            }
+        }
+
+        $full_phone = $country_code . $new_phone;
+        if (db_one("SELECT id FROM users WHERE phone = ? AND id <> ? LIMIT 1", [$full_phone, $user_id])) {
+            settings_done('error', 'This phone number cannot be used. Please try another one.');
+        }
+
+        db_query("UPDATE users SET phone = ? WHERE id = ? LIMIT 1", [$full_phone, $user_id]);
+        settings_done('success', 'Phone number updated successfully!');
+    }
+
+    // ---------- CHANGE EMAIL, STEP 1: send verification code ----------
+    if (isset($_POST['update_email'])) {
+        if ($is_google) {
+            settings_done('error', 'This email is connected with your Google account and cannot be changed.');
+        }
+
+        $new_email = mb_strtolower(post_str('new_email', 190));
+        if (!filter_var($new_email, FILTER_VALIDATE_EMAIL)) {
+            settings_done('error', 'Invalid email format.');
+        }
+        if ($new_email === mb_strtolower((string)$user['email'])) {
+            settings_done('error', 'That is already your email address.');
+        }
+        if (!rate_limit('settings_email_send', 3, 900)) {
+            settings_done('error', 'Too many requests. Please try again in 15 minutes.');
+        }
+        if (!settings_check_password($user, (string)($_POST['confirm_password_email'] ?? ''))) {
+            settings_done('error', 'Incorrect password. Please try again.');
+        }
+
+        require_once __DIR__ . '/mail_helper.php';
+        if (!mail_configured()) {
+            settings_done('error', 'Email changes are unavailable right now because email sending is not configured.');
+        }
+
+        $otp   = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        $taken = (bool)db_one("SELECT id FROM users WHERE email = ? AND id <> ? LIMIT 1", [$new_email, $user_id]);
+
+        // Same response whether or not the address is already registered (no account enumeration).
+        if (!$taken) {
+            $body = '<p>Hi ' . e($user['first_name']) . ',</p>'
+                  . '<p>Use this code to confirm your new SocialFlow email address:</p>'
+                  . '<h2 style="text-align:center;letter-spacing:4px;">' . e($otp) . '</h2>'
+                  . '<p>The code is valid for 15 minutes. If you did not request this, you can ignore this email.</p>';
+            if (!send_mail($new_email, 'Confirm your new SocialFlow email', $body)) {
+                settings_done('error', 'We could not send the verification email. Please try again later.');
+            }
+        }
+
+        $_SESSION['email_change'] = [
+            'email'    => $new_email,
+            'hash'     => $taken ? password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT) : password_hash($otp, PASSWORD_DEFAULT),
+            'expires'  => time() + EMAIL_OTP_TTL,
+            'attempts' => 0,
+        ];
+        settings_done('success', 'We sent a 6-digit code to ' . $new_email . '. Enter it below to confirm the change.');
+    }
+
+    // ---------- CHANGE EMAIL, STEP 2: verify code ----------
+    if (isset($_POST['verify_email_otp'])) {
+        $pending = $_SESSION['email_change'] ?? null;
+        if (!$pending || $pending['expires'] < time()) {
+            unset($_SESSION['email_change']);
+            settings_done('error', 'The verification code has expired. Please request a new one.');
+        }
+        if ($pending['attempts'] >= EMAIL_OTP_TRIES) {
+            unset($_SESSION['email_change']);
+            settings_done('error', 'Too many wrong codes. Please request a new one.');
+        }
+
+        $code = preg_replace('/\D/', '', (string)($_POST['otp_code_email'] ?? ''));
+        if (strlen($code) !== 6 || !password_verify($code, $pending['hash'])) {
+            $_SESSION['email_change']['attempts']++;
+            settings_done('error', 'Incorrect code. Please check your email and try again.');
+        }
+
+        if (db_one("SELECT id FROM users WHERE email = ? AND id <> ? LIMIT 1", [$pending['email'], $user_id])) {
+            unset($_SESSION['email_change']);
+            settings_done('error', 'This email address cannot be used. Please try another one.');
+        }
+
+        try {
+            db_query("UPDATE users SET email = ? WHERE id = ?", [$pending['email'], $user_id]);
+        } catch (mysqli_sql_exception $ex) {
+            unset($_SESSION['email_change']);
+            if ($ex->getCode() === 1062) {
+                settings_done('error', 'This email address cannot be used. Please try another one.');
+            }
+            throw $ex;
+        }
+
+        $old_email = (string)$user['email'];
+        unset($_SESSION['email_change']);
+        $_SESSION['email'] = $pending['email'];
+        session_regenerate_id(true);
+
+        // Let the old address know (best effort).
+        require_once __DIR__ . '/mail_helper.php';
+        @send_mail(
+            $old_email,
+            'Your SocialFlow email was changed',
+            '<p>The email address on your SocialFlow account was changed to ' . e($pending['email'])
+            . '.</p><p>If this was not you, contact support immediately.</p>'
+        );
+
+        settings_done('success', 'Email updated successfully!');
+    }
+
+    // ---------- CHANGE EMAIL: cancel ----------
+    if (isset($_POST['cancel_email_change'])) {
+        unset($_SESSION['email_change']);
+        redirect('setting.php');
+    }
+
+    redirect('setting.php');
 }
+
+$pending_email = $_SESSION['email_change'] ?? null;
+if ($pending_email && $pending_email['expires'] < time()) {
+    unset($_SESSION['email_change']);
+    $pending_email = null;
+}
+
+$msg_success = flash('settings_success');
+$msg_error   = flash('settings_error');
 
 ?>
 
@@ -254,14 +360,19 @@ if (isset($_POST['update_email'])) {
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>User Settings</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet" />
-  <link rel="stylesheet" href="bootstrap-icons.css" />
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+  <?= csrf_meta() ?>
   <link rel="stylesheet" href="bootstrap.min.css">
   <link rel="stylesheet" href="bootstrap-icons.css">
   <script src="jquery-3.7.1.min.js"></script>
   <script src="bootstrap.bundle.min.js"></script>
+  <?= csrf_script() ?>
   <style>
+    .settings-subsection {
+      border-top: 1px solid rgba(109, 40, 217, 0.25);
+      padding-top: 15px;
+      margin: 15px 0;
+    }
+
     @font-face {
       font-family: "bootstrap-icons";
       src: url("./bootstrap-icons.woff2") format("woff2"),
@@ -476,10 +587,6 @@ if (isset($_POST['update_email'])) {
     h1 {
       color: black;
     }
-
-    .settings-card {
-      box-shadow: 0px 4px 12px solid black;
-    }
   </style>
 </head>
 
@@ -491,7 +598,7 @@ if (isset($_POST['update_email'])) {
         <p>SocialFlow</p>
       </div>
       <nav class="menu">
-        <a href="login.php" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
+        <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
             class="text">Logout</span> </a>
         <a href="feed.php"><i class="bi bi-houses" aria-hidden="true"></i><span class="text">Feed</span></a>
         <a href="post.php"><i class="bi bi-plus-circle" aria-hidden="true"></i><span class="text">Posts</span></a>
@@ -510,119 +617,141 @@ if (isset($_POST['update_email'])) {
     <div class="main" id="main">
       <div class="topbar">
         <button class="toggle-btn" onclick="toggleSidebar()">☰</button>
-        <h1>Search</h1>
+        <h1>Settings</h1>
         <button class="dark-mode-btn" onclick="toggleDarkMode()">🌙</button>
       </div>
-      <?php if (!empty($message)): ?>
-        <div class="alert alert-info text-center py-2">
-          <?= htmlspecialchars($message); ?>
-        </div>
+      <?php if ($msg_success): ?>
+        <div class="alert alert-success text-center py-2"><?= e($msg_success) ?></div>
       <?php endif; ?>
-
+      <?php if ($msg_error): ?>
+        <div class="alert alert-danger text-center py-2"><?= e($msg_error) ?></div>
+      <?php endif; ?>
+      <?php if ($suspended): ?>
+        <div class="alert alert-warning text-center py-2">Your account is suspended. Settings are read-only.</div>
+      <?php endif; ?>
 
       <div class="settings-card">
         <h5>Profile Info</h5>
-        <p><strong>Name:</strong>
-          <?php echo htmlspecialchars($user['first_name'] . " " . $user['last_name']); ?></p>
-        <p><strong>Email:</strong> <?php echo htmlspecialchars($user['email']); ?></p>
+        <p><strong>Name:</strong> <?= e(trim($user['first_name'] . ' ' . $user['last_name'])) ?></p>
+        <p><strong>Email:</strong> <?= e($user['email']) ?></p>
+        <?php if (!empty($user['phone'])): ?>
+          <p><strong>Phone:</strong> <?= e($user['phone']) ?></p>
+        <?php endif; ?>
       </div>
 
       <div class="settings-card">
-        <h5>Change Password</h5>
-        <form method="post">
+        <h5><?= $has_password ? 'Change Password' : 'Set a Password' ?></h5>
+        <form method="post" autocomplete="off">
+          <?= csrf_field() ?>
+          <?php if ($has_password): ?>
+            <div class="mb-3">
+              <label for="current_password" class="form-label">Current Password :</label>
+              <input type="password" class="form-control" id="current_password" name="current_password" required autocomplete="current-password">
+            </div>
+          <?php else: ?>
+            <p class="small" style="opacity:0.8;">Your account uses Google sign-in. You can also set a password for email login.</p>
+          <?php endif; ?>
           <div class="mb-3">
             <label for="new_password" class="form-label">New Password :</label>
-            <input type="password" class="form-control" id="new_password" name="new_password" minlength="3" required>
+            <input type="password" class="form-control" id="new_password" name="new_password" minlength="8" maxlength="72" required autocomplete="new-password">
+            <div class="form-text">At least 8 characters, with letters and numbers.</div>
           </div>
-          <button type="submit" name="update_password" class="btn btn-purple">Update Password</button>
+          <div class="mb-3">
+            <label for="confirm_new_password" class="form-label">Confirm New Password :</label>
+            <input type="password" class="form-control" id="confirm_new_password" name="confirm_new_password" minlength="8" maxlength="72" required autocomplete="new-password">
+          </div>
+          <button type="submit" name="update_password" class="btn btn-purple" <?= $suspended ? 'disabled' : '' ?>>Update Password</button>
         </form>
       </div>
 
       <div class="settings-card">
         <h5>Settings</h5>
         <form method="post" id="settingsForm">
+          <?= csrf_field() ?>
           <div class="form-check form-switch mb-3">
-            <input class="form-check-input" type="checkbox" id="notifications" name="notifications" <?php echo ($settings['notifications_enabled'] ? 'checked' : ''); ?>>
+            <input class="form-check-input" type="checkbox" id="notifications" name="notifications" <?= $cur_notify ? 'checked' : '' ?>>
             <label class="form-check-label" for="notifications">Enable Notifications</label>
           </div>
 
           <div class="mb-3">
-            <label class="form-label">Privacy Mode:</label>
-            <select class="form-select" name="privacy_mode" required>
-              <option value="public" <?php echo ($settings['privacy_mode'] == 'public' ? 'selected' : ''); ?>>Public
-              </option>
-              <option value="private" <?php echo ($settings['privacy_mode'] == 'private' ? 'selected' : ''); ?>>Private
-              </option>
+            <label class="form-label" for="privacy_mode">Privacy Mode:</label>
+            <select class="form-select" id="privacy_mode" name="privacy_mode" required>
+              <option value="public" <?= $cur_privacy === 'public' ? 'selected' : '' ?>>Public</option>
+              <option value="private" <?= $cur_privacy === 'private' ? 'selected' : '' ?>>Private (posts visible only to your followers; hidden from suggestions)</option>
             </select>
           </div>
 
           <div class="mb-3">
-            <label class="form-label">Share On Platform:</label>
-            <select class="form-select" name="share_platform" required>
-              <option value="facebook" <?php echo ($settings['share_platform'] == 'facebook' ? 'selected' : ''); ?>>
-                Facebook</option>
-              <option value="whatsapp" <?php echo ($settings['share_platform'] == 'whatsapp' ? 'selected' : ''); ?>>
-                WhatsApp</option>
-              <option value="twitter" <?php echo ($settings['share_platform'] == 'twitter' ? 'selected' : ''); ?>>Twitter
-              </option>
-              <option value="linkedin" <?php echo ($settings['share_platform'] == 'linkedin' ? 'selected' : ''); ?>>
-                LinkedIn</option>
+            <label class="form-label" for="share_platform">Share On Platform:</label>
+            <select class="form-select" id="share_platform" name="share_platform" required>
+              <?php foreach (['facebook' => 'Facebook', 'whatsapp' => 'WhatsApp', 'twitter' => 'Twitter', 'linkedin' => 'LinkedIn'] as $val => $label): ?>
+                <option value="<?= e($val) ?>" <?= $cur_share === $val ? 'selected' : '' ?>><?= e($label) ?></option>
+              <?php endforeach; ?>
             </select>
           </div>
 
           <div class="mb-3">
-            <label class="form-label">Language:</label>
-            <select class="form-select" name="language" required>
-              <option value="en" <?php echo ($settings['language'] == 'en' ? 'selected' : ''); ?>>English
-              </option>
-              <option value="es" <?php echo ($settings['language'] == 'es' ? 'selected' : ''); ?>>Spanish
-              </option>
-              <option value="hn" <?php echo ($settings['language'] == 'hn' ? 'selected' : ''); ?>>Hindi
-              </option>
+            <label class="form-label" for="language">Language:</label>
+            <select class="form-select" id="language" name="language" required>
+              <?php foreach (['en' => 'English', 'es' => 'Spanish (coming soon)', 'hn' => 'Hindi (coming soon)'] as $val => $label): ?>
+                <option value="<?= e($val) ?>" <?= $cur_lang === $val ? 'selected' : '' ?>><?= e($label) ?></option>
+              <?php endforeach; ?>
             </select>
+            <div class="form-text">The site is currently available in English only. Your choice is saved and will be applied once translations are available.</div>
           </div>
-          <div class="settings-card">
+
+          <div class="settings-subsection">
             <h5>Auto Logout Timer</h5>
             <div class="form-check form-switch">
-              <input class="form-check-input" type="checkbox" id="autoLogoutToggle" <?php echo $auto_logout_enabled ? 'checked' : ''; ?>>
+              <input class="form-check-input" type="checkbox" id="autoLogoutToggle" name="auto_logout_enabled" value="1" <?= $auto_logout_enabled ? 'checked' : '' ?>>
               <label class="form-check-label" for="autoLogoutToggle">Enable Auto Logout</label>
             </div>
 
-            <div id="autoLogoutSettings"
-              style="display: <?php echo $auto_logout_enabled ? 'block' : 'none'; ?>; margin-top: 15px;">
-              <label for="logoutHours" style="display:block; margin-bottom:8px;">Select Timeout Duration
-                (Hours):</label>
+            <div id="autoLogoutSettings" style="display: <?= $auto_logout_enabled ? 'block' : 'none' ?>; margin-top: 15px;">
+              <label for="logoutHours" style="display:block; margin-bottom:8px;">Select Timeout Duration (Hours):</label>
               <select id="logoutHours" name="auto_logout_timer" class="form-select" style="max-width:200px;">
-                <?php
-                $hour_options = [1, 2, 4, 6, 8, 12];
-                foreach ($hour_options as $hour) {
-                  $selected = ($hour == $auto_logout_hours) ? 'selected' : '';
-                  echo "<option value='$hour' $selected>$hour hour" . ($hour > 1 ? 's' : '') . "</option>";
-                }
-                ?>
+                <?php foreach (SETTING_HOURS as $hour): ?>
+                  <option value="<?= (int)$hour ?>" <?= $hour === $auto_logout_hours ? 'selected' : '' ?>><?= (int)$hour ?> hour<?= $hour > 1 ? 's' : '' ?></option>
+                <?php endforeach; ?>
               </select>
               <p id="logoutInfo" style="margin-top:10px; font-size:14px; opacity:0.8;">
-                You will be logged out automatically after <span id="hoursText"><?php echo $auto_logout_hours; ?></span>
-                hours of inactivity.
+                You will be logged out automatically after <span id="hoursText"><?= (int)$auto_logout_hours ?></span>
+                hours of inactivity on this page.
               </p>
             </div>
           </div>
-          <button type="submit" name="save_settings" class="btn btn-purple">Save Settings</button>
+          <button type="submit" name="save_settings" class="btn btn-purple" <?= $suspended ? 'disabled' : '' ?>>Save Settings</button>
         </form>
       </div>
+
       <div class="settings-card">
         <h5><i class="bi bi-music-note-list text-success"></i> &nbsp; Listen Music</h5>
         <iframe style="border-radius:12px" src="https://open.spotify.com/embed/playlist/1Oye8KBUgRPKZGqdqAS3uz"
-          width="100%" height="80" frameborder="0" allowfullscreen
+          width="100%" height="80" frameborder="0" loading="lazy" title="Spotify playlist"
+          referrerpolicy="strict-origin-when-cross-origin"
+          sandbox="allow-scripts allow-same-origin allow-popups"
           allow="autoplay; clipboard-write; encrypted-media; picture-in-picture">
         </iframe>
       </div>
 
       <div class="settings-card">
         <h5>Danger Zone</h5>
+        <p class="small" style="opacity:0.8;">Deleting your account permanently removes your profile, posts, comments, likes, followers and messages.</p>
         <form method="post"
           onsubmit="return confirm('Are you sure you want to delete your account? This action cannot be undone.');">
-          <button type="submit" name="delete_account" class="btn btn-danger">Delete Account</button>
+          <?= csrf_field() ?>
+          <?php if ($has_password): ?>
+            <div class="mb-3" style="max-width:320px;">
+              <label for="delete_password" class="form-label">Enter your password to confirm</label>
+              <input type="password" name="delete_password" id="delete_password" class="form-control" required autocomplete="current-password">
+            </div>
+          <?php else: ?>
+            <div class="mb-3" style="max-width:320px;">
+              <label for="delete_confirm" class="form-label">Type DELETE to confirm</label>
+              <input type="text" name="delete_confirm" id="delete_confirm" class="form-control" required pattern="DELETE" autocomplete="off">
+            </div>
+          <?php endif; ?>
+          <button type="submit" name="delete_account" class="btn btn-danger" <?= $suspended ? 'disabled' : '' ?>>Delete Account</button>
         </form>
       </div>
 
@@ -635,43 +764,34 @@ if (isset($_POST['update_email'])) {
           Update Phone Number
         </button>
 
-        <!-- Hidden update form -->
         <form method="post" id="phoneForm" style="display: none; margin-top: 15px;">
+          <?= csrf_field() ?>
+          <div class="mb-3">
+            <label for="country_code" class="form-label">Country Code</label>
+            <select name="country_code" id="country_code" class="form-select" style="max-width:120px;">
+              <?php
+              $flags = ['+91' => '🇮🇳', '+1' => '🇺🇸', '+44' => '🇬🇧', '+971' => '🇦🇪', '+61' => '🇦🇺', '+81' => '🇯🇵', '+49' => '🇩🇪', '+33' => '🇫🇷'];
+              foreach (SETTING_COUNTRY as $cc): ?>
+                <option value="<?= e($cc) ?>" <?= $cc === '+91' ? 'selected' : '' ?>><?= ($flags[$cc] ?? '') . ' ' . e($cc) ?></option>
+              <?php endforeach; ?>
+            </select>
+          </div>
           <div class="mb-3">
             <label for="new_phone" class="form-label">New Phone Number</label>
-            <div class="mb-3">
-              <label for="country_code" class="form-label">Country Code</label>
-              <select name="country_code" id="country_code" class="form-select" style="max-width:120px;">
-                <option value="+91" selected>🇮🇳 +91</option>
-                <option value="+1">🇺🇸 +1</option>
-                <option value="+44">🇬🇧 +44</option>
-                <option value="+971">🇦🇪 +971</option>
-                <option value="+61">🇦🇺 +61</option>
-                <option value="+81">🇯🇵 +81</option>
-                <option value="+49">🇩🇪 +49</option>
-                <option value="+33">🇫🇷 +33</option>
-              </select>
-            </div>
             <input type="text" name="new_phone" id="new_phone" class="form-control" placeholder="Enter new phone number"
-              required pattern="[0-9]{7,15}" maxlength="15">
+              required pattern="[0-9]{7,15}" maxlength="15" inputmode="numeric">
           </div>
 
-          <div class="mb-3">
-            <label for="confirm_password" class="form-label">Confirm Password</label>
-            <input type="password" name="confirm_password" id="confirm_password" class="form-control"
-              placeholder="Enter your current password" required>
-          </div>
+          <?php if ($has_password): ?>
+            <div class="mb-3">
+              <label for="confirm_password" class="form-label">Confirm Password</label>
+              <input type="password" name="confirm_password" id="confirm_password" class="form-control"
+                placeholder="Enter your current password" required autocomplete="current-password">
+            </div>
+          <?php endif; ?>
 
-          <!-- OTP section placeholder  -->
-          <div class="mb-3" id="otpSection" style="display:none;">
-            <label for="otp_code" class="form-label">Enter OTP</label>
-            <input type="text" id="otp_code" class="form-control" placeholder="Enter 6-digit OTP">
-          </div>
-
-          <button type="submit" name="update_phone" class="btn btn-purple w-100">Save New Number</button>
+          <button type="submit" name="update_phone" class="btn btn-purple w-100" <?= $suspended ? 'disabled' : '' ?>>Save New Number</button>
         </form>
-
-
       </div>
 
       <div class="settings-card">
@@ -679,40 +799,44 @@ if (isset($_POST['update_email'])) {
           <i class="bi bi-envelope"></i> &nbsp; Change Email
         </h5>
 
-        <!-- Toggle button -->
-        <button type="button" class="btn btn-purple btn-sm" id="toggleEmailForm">
-          Update Email
-        </button>
+        <?php if ($is_google): ?>
+          <p class="small mb-0" style="opacity:0.8;">This email is connected with your Google account and cannot be changed.</p>
+        <?php elseif ($pending_email): ?>
+          <p>Enter the 6-digit code we sent to <strong><?= e($pending_email['email']) ?></strong>.</p>
+          <form method="post" autocomplete="off">
+            <?= csrf_field() ?>
+            <div class="mb-3" id="otpSectionEmail">
+              <label for="otp_code_email" class="form-label">Verification code</label>
+              <input type="text" name="otp_code_email" id="otp_code_email" class="form-control" placeholder="Enter 6-digit code"
+                required pattern="[0-9]{6}" maxlength="6" inputmode="numeric" autocomplete="one-time-code" style="max-width:200px;">
+            </div>
+            <button type="submit" name="verify_email_otp" class="btn btn-purple">Confirm New Email</button>
+            <button type="submit" name="cancel_email_change" class="btn btn-outline-secondary" formnovalidate>Cancel</button>
+          </form>
+        <?php else: ?>
+          <button type="button" class="btn btn-purple btn-sm" id="toggleEmailForm">
+            Update Email
+          </button>
 
-        <!-- Hidden update form -->
-        <form method="post" id="emailForm" style="display: none; margin-top: 15px;">
-          <div class="mb-3">
-            <label for="new_email" class="form-label">New Email</label>
-            <input type="email" name="new_email" id="new_email" class="form-control"
-              placeholder="Enter new email address" required>
-          </div>
+          <form method="post" id="emailForm" style="display: none; margin-top: 15px;">
+            <?= csrf_field() ?>
+            <div class="mb-3">
+              <label for="new_email" class="form-label">New Email</label>
+              <input type="email" name="new_email" id="new_email" class="form-control"
+                placeholder="Enter new email address" required maxlength="190">
+            </div>
 
-          <div class="mb-3">
-            <label for="confirm_password_email" class="form-label">Confirm Password</label>
-            <input type="password" name="confirm_password_email" id="confirm_password_email" class="form-control"
-              placeholder="Enter your current password" required>
-          </div>
+            <div class="mb-3">
+              <label for="confirm_password_email" class="form-label">Confirm Password</label>
+              <input type="password" name="confirm_password_email" id="confirm_password_email" class="form-control"
+                placeholder="Enter your current password" required autocomplete="current-password">
+            </div>
 
-          <!-- OTP section placeholder (for later use) -->
-          <div class="mb-3" id="otpSectionEmail" style="display:none;">
-            <label for="otp_code_email" class="form-label">Enter OTP</label>
-            <input type="text" id="otp_code_email" class="form-control" placeholder="Enter 6-digit OTP">
-          </div>
-
-          <button type="submit" name="update_email" class="btn btn-purple w-100">Save New Email</button>
-        </form>
-
+            <p class="small" style="opacity:0.8;">We'll email a verification code to the new address.</p>
+            <button type="submit" name="update_email" class="btn btn-purple w-100" <?= $suspended ? 'disabled' : '' ?>>Send Verification Code</button>
+          </form>
+        <?php endif; ?>
       </div>
-      <?php if (!empty($message)): ?>
-        <div class="alert alert-info text-center mt-3 py-2">
-          <?= htmlspecialchars($message); ?>
-        </div>
-      <?php endif; ?>
 
       <script>
         function toggleSidebar() {
@@ -722,98 +846,58 @@ if (isset($_POST['update_email'])) {
           main.classList.toggle('collapsed');
         }
 
-        // 🌙 Dark Mode Toggle
+        // Dark Mode Toggle
         function toggleDarkMode() {
           document.body.classList.toggle('dark-mode');
-          localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+          try {
+            localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+          } catch (e) {}
         }
 
-        // Load saved theme + logout preferences
         window.onload = function () {
-          if (localStorage.getItem('theme') === 'dark') {
-            document.body.classList.add('dark-mode');
-          }
+          try {
+            if (localStorage.getItem('theme') === 'dark') {
+              document.body.classList.add('dark-mode');
+            }
+          } catch (e) {}
+        };
 
-          // 🕒 Load Auto Logout saved state
-          const savedToggle = localStorage.getItem('autoLogoutEnabled');
-          const savedHours = localStorage.getItem('autoLogoutHours');
-
-          const toggle = document.getElementById('autoLogoutToggle');
-          const settings = document.getElementById('autoLogoutSettings');
-          const hourSelect = document.getElementById('logoutHours');
-          const hoursText = document.getElementById('hoursText');
-
-          if (savedToggle === 'true') {
-            toggle.checked = true;
-            settings.style.display = 'block';
-          } else {
-            toggle.checked = false;
-            settings.style.display = 'none';
-          }
-
-          if (savedHours) {
-            hourSelect.value = savedHours;
-            hoursText.textContent = savedHours;
-          }
-
-          // Start timer if enabled
-          if (toggle.checked) {
-            startLogoutTimer();
-          }
-        }
-
-        // 🕒 Auto Logout JS Logic
-        const toggle = document.getElementById('autoLogoutToggle');
-        const settings = document.getElementById('autoLogoutSettings');
+        // Auto Logout: the saved server value is the source of truth.
+        const LOGOUT_URL = <?= js('logout.php?token=' . csrf_token()) ?>;
+        const savedAutoLogoutHours = <?= js($auto_logout_enabled ? $auto_logout_hours : 0) ?>;
+        const autoToggle = document.getElementById('autoLogoutToggle');
+        const autoSettingsBox = document.getElementById('autoLogoutSettings');
         const hourSelect = document.getElementById('logoutHours');
         const hoursText = document.getElementById('hoursText');
-        let logoutTimer;
+        let logoutTimer = null;
         let lastActivity = Date.now();
 
-        toggle.addEventListener('change', function () {
-          if (this.checked) {
-            settings.style.display = 'block';
-            console.log('Auto logout enabled');
-            localStorage.setItem('autoLogoutEnabled', 'true');
-            startLogoutTimer();
-          } else {
-            settings.style.display = 'none';
-            console.log('Auto logout disabled');
-            localStorage.setItem('autoLogoutEnabled', 'false');
-            clearInterval(logoutTimer);
-          }
+        autoToggle.addEventListener('change', function () {
+          autoSettingsBox.style.display = this.checked ? 'block' : 'none';
         });
 
         hourSelect.addEventListener('change', () => {
           hoursText.textContent = hourSelect.value;
-          localStorage.setItem('autoLogoutHours', hourSelect.value);
-          if (toggle.checked) {
-            clearInterval(logoutTimer);
-            startLogoutTimer();
-            console.log(`Logout timer updated to ${hourSelect.value} hours`);
-          }
         });
 
-        // Detect activity
-        document.addEventListener('mousemove', resetTimer);
-        document.addEventListener('keypress', resetTimer);
+        ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'].forEach(evt =>
+          document.addEventListener(evt, () => { lastActivity = Date.now(); }, { passive: true })
+        );
 
-        function resetTimer() {
-          lastActivity = Date.now();
+        function startLogoutTimer(hours) {
+          const ms = hours * 60 * 60 * 1000;
+          clearInterval(logoutTimer);
+          logoutTimer = setInterval(() => {
+            if (Date.now() - lastActivity > ms) {
+              clearInterval(logoutTimer);
+              alert('Session expired! Auto logging out.');
+              window.location.href = LOGOUT_URL;
+            }
+          }, 60000);
         }
 
-        function startLogoutTimer() {
-          const hours = parseInt(hourSelect.value);
-          const milliseconds = hours * 60 * 60 * 1000;
-          clearInterval(logoutTimer);
-
-          logoutTimer = setInterval(() => {
-            const now = Date.now();
-            if (now - lastActivity > milliseconds) {
-              alert('Session expired! Auto logging out.');
-              window.location.href = 'login.php';
-            }
-          }, 60000); // check every 1 minute
+        if (savedAutoLogoutHours > 0) {
+          startLogoutTimer(savedAutoLogoutHours);
         }
       </script>
       <script>
@@ -830,23 +914,25 @@ if (isset($_POST['update_email'])) {
             toggleBtn.textContent = "Update Phone Number";
           }
         });
-      </script>
 
-      <script>
         // Toggle Email Update Form
         const toggleEmailBtn = document.getElementById('toggleEmailForm');
         const emailForm = document.getElementById('emailForm');
 
-        toggleEmailBtn.addEventListener('click', () => {
-          if (emailForm.style.display === "none") {
-            emailForm.style.display = "block";
-            toggleEmailBtn.textContent = "Cancel";
-          } else {
-            emailForm.style.display = "none";
-            toggleEmailBtn.textContent = "Update Email";
-          }
-        });
+        if (toggleEmailBtn && emailForm) {
+          toggleEmailBtn.addEventListener('click', () => {
+            if (emailForm.style.display === "none") {
+              emailForm.style.display = "block";
+              toggleEmailBtn.textContent = "Cancel";
+            } else {
+              emailForm.style.display = "none";
+              toggleEmailBtn.textContent = "Update Email";
+            }
+          });
+        }
       </script>
+    </div>
+  </div>
 
 </body>
 

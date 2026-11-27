@@ -1,43 +1,100 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-// --- Restrict page to logged-in admins only ---
-if (!isset($_SESSION['role']) || !isset($_SESSION['adminname'])) {
-    header("Location: login.php");
-    exit();
-}
-
-$loggedRole = $_SESSION['role']; // viewer / editor / superadmin
+// --- Restrict page to logged-in admins only (any role can view) ---
+$loggedRole  = require_admin(['superadmin', 'editor', 'viewer']);
 $loggedAdmin = $_SESSION['adminname'];
+$canModerate = in_array($loggedRole, ['editor', 'superadmin'], true);
 
-// --- Handle post status or delete actions (only for editor/superadmin) ---
-if (isset($_GET['action']) && isset($_GET['id']) && in_array($loggedRole, ['editor', 'superadmin'])) {
-    $post_id = intval($_GET['id']);
-    $action = $_GET['action'];
-
-    if ($action === 'delete') {
-        $conn->query("DELETE FROM posts WHERE id = $post_id");
-        $msg = "Post deleted successfully.";
-    } elseif ($action === 'publish') {
-        $conn->query("UPDATE posts SET status='published' WHERE id = $post_id");
-        $msg = "Post published.";
-    } elseif ($action === 'draft') {
-        $conn->query("UPDATE posts SET status='draft' WHERE id = $post_id");
-        $msg = "Post moved to draft.";
+/** Split legacy "text||MEDIA||uploads/file" content; media only accepted when it is a local upload. */
+function admin_post_split(?string $content): array
+{
+    $parts = explode('||MEDIA||', (string)$content, 2);
+    $media = trim($parts[1] ?? '');
+    // Only real uploaded media files (never uploads/index.html or other non-media files).
+    if (!preg_match('~^uploads/[A-Za-z0-9_-]+\.(jpe?g|png|gif|webp|mp4|webm|ogg|ogv|mp3|wav|m4a|oga)$~i', $media)) {
+        $media = '';
     }
+    return [$parts[0], $media];
 }
 
-// --- Fetch all posts with user info ---
-$sql = "
-SELECT p.*, u.first_name, u.last_name, u.email, u.status AS user_status,
-       (SELECT COUNT(*) FROM post_likes WHERE post_id=p.id) as like_count,
-       (SELECT COUNT(*) FROM post_comments WHERE post_id=p.id) as comment_count
+// --- Handle post status or delete actions (POST + CSRF, editor/superadmin only) ---
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    csrf_verify();
+    if (!$canModerate) {
+        flash('admin_post', 'Your role is read-only: you cannot change or delete posts.');
+        redirect('admin_post.php?page=' . max(1, post_int('page', 1)));
+    }
+
+    $post_id = post_int('id');
+    $action  = post_str('action', 20);
+    $page    = max(1, post_int('page', 1));
+
+    if ($post_id <= 0 || !in_array($action, ['delete', 'publish', 'draft'], true)) {
+        flash('admin_post', 'Invalid request.');
+        redirect('admin_post.php?page=' . $page);
+    }
+
+    $post = db_one('SELECT id, content FROM posts WHERE id = ?', [$post_id]);
+    if (!$post) {
+        flash('admin_post', 'Post not found (it may already have been deleted).');
+        redirect('admin_post.php?page=' . $page);
+    }
+
+    try {
+        if ($action === 'delete') {
+            [, $mediaPath] = admin_post_split($post['content']);
+            $conn->begin_transaction();
+            db_query('DELETE FROM post_likes WHERE post_id = ?', [$post_id]);
+            db_query('DELETE FROM post_comments WHERE post_id = ?', [$post_id]);
+            try {
+                db_query('DELETE FROM notifications WHERE post_id = ?', [$post_id]);
+            } catch (mysqli_sql_exception $e) {
+                // notifications table/column may not exist on older installs; not fatal.
+                error_log('[SocialFlow] admin_post notifications cleanup skipped: ' . $e->getMessage());
+            }
+            $stmt = db_query('DELETE FROM posts WHERE id = ?', [$post_id]);
+            $deleted = $stmt instanceof mysqli_stmt ? $stmt->affected_rows : 0;
+            $conn->commit();
+            if ($deleted > 0) {
+                if ($mediaPath !== '') {
+                    delete_upload($mediaPath);
+                }
+                flash('admin_post', 'Post deleted successfully.');
+            } else {
+                flash('admin_post', 'Post could not be deleted.');
+            }
+        } else {
+            $newStatus = $action === 'publish' ? 'published' : 'draft';
+            db_query('UPDATE posts SET status = ? WHERE id = ?', [$newStatus, $post_id]);
+            flash('admin_post', $action === 'publish' ? 'Post published.' : 'Post moved to draft.');
+        }
+    } catch (mysqli_sql_exception $e) {
+        try { $conn->rollback(); } catch (Throwable $ignored) {}
+        error_log('[SocialFlow] admin_post action failed: ' . $e->getMessage());
+        flash('admin_post', 'Action failed. Please try again.');
+    }
+    redirect('admin_post.php?page=' . $page);
+}
+
+$msg = flash('admin_post');
+
+// --- Fetch posts with user info (paginated; LEFT JOIN so posts of deleted users still appear) ---
+$perPage    = 30;
+$totalPosts = (int)(db_one('SELECT COUNT(*) AS c FROM posts')['c'] ?? 0);
+$totalPages = max(1, (int)ceil($totalPosts / $perPage));
+$page       = min(max(1, get_int('page', 1)), $totalPages);
+$offset     = ($page - 1) * $perPage;
+
+$posts = db_all("
+SELECT p.id, p.content, p.status, p.created_at, u.first_name, u.last_name,
+       (SELECT COUNT(*) FROM post_likes WHERE post_id = p.id) AS like_count,
+       (SELECT COUNT(*) FROM post_comments WHERE post_id = p.id) AS comment_count
 FROM posts p
-JOIN users u ON p.user_id = u.id
-ORDER BY p.created_at DESC
-";
-$result = $conn->query($sql);
+LEFT JOIN users u ON p.user_id = u.id
+ORDER BY p.created_at DESC, p.id DESC
+LIMIT ? OFFSET ?
+", [$perPage, $offset]);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -46,13 +103,9 @@ $result = $conn->query($sql);
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Admin Posts</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+    <?= csrf_meta() ?>
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-     <link rel="stylesheet" href="bootstrap.min.css">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="jquery-3.7.1.min.js"></script>
-    <script src="bootstrap.bundle.min.js"></script>
     <style>
         @font-face {
             font-family: "bootstrap-icons";
@@ -347,7 +400,7 @@ $result = $conn->query($sql);
                 <p>SocialFlow</p>
             </div>
             <nav class="menu">
-                <a href="login.php" class="logout"><i class="bi bi-box-arrow-right"></i> <span
+                <a href="logout.php?token=<?= e(csrf_token()) ?>" class="logout"><i class="bi bi-box-arrow-right"></i> <span
                         class="text">Logout</span></a>
                 <a href="admin_dashboard.php"><i class="bi bi-house-door"></i> <span class="text">Dashboard</span></a>
                 <a href="admin_user.php"><i class="bi bi-people"></i> <span class="text">Users</span></a>
@@ -373,37 +426,60 @@ $result = $conn->query($sql);
             </div>
             <div class="container py-4">
 
+                <?php if ($msg): ?>
+                    <div class="alert alert-info alert-dismissible fade show mx-auto" style="max-width:720px" role="alert">
+                        <?= e($msg) ?>
+                        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                    </div>
+                <?php endif; ?>
 
-                <?php while ($post = $result->fetch_assoc()): ?>
+                <?php if (!$canModerate): ?>
+                    <p class="text-center text-muted small">You have read-only (viewer) access.</p>
+                <?php endif; ?>
+
+                <?php if (!$posts): ?>
+                    <p class="text-center text-muted">No posts yet.</p>
+                <?php endif; ?>
+
+                <?php foreach ($posts as $post):
+                    [$postText, $mediaPath] = admin_post_split($post['content']);
+                    $authorName = trim(($post['first_name'] ?? '') . ' ' . ($post['last_name'] ?? ''));
+                    if ($authorName === '') {
+                        $authorName = '(deleted user)';
+                    }
+                    $isPublished = ($post['status'] ?? '') === 'published';
+                ?>
                     <div class="post-card">
                         <div class="d-flex justify-content-between align-items-center">
-                            <h5><?= htmlspecialchars($post['first_name'] . ' ' . $post['last_name']) ?>
-                            </h5>
+                            <h5><?= e($authorName) ?></h5>
+                            <?php if (!empty($post['created_at'])): ?>
+                                <small class="text-muted"><?php $postTs = strtotime((string)$post['created_at']); ?>
+                                <?= $postTs ? e(date('M d, Y h:i A', $postTs)) : '-' ?></small>
+                            <?php endif; ?>
                         </div>
-                        <p class="mt-2"><?= nl2br(htmlspecialchars(explode('||MEDIA||', $post['content'])[0])) ?></p>
+                        <p class="mt-2"><?= nl2br(e($postText)) ?></p>
 
                         <?php
-                        $mediaPath = explode('||MEDIA||', $post['content'])[1] ?? '';
-                        if ($mediaPath):
+                        if ($mediaPath !== ''):
                             $ext = strtolower(pathinfo($mediaPath, PATHINFO_EXTENSION));
-                            if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif'])): ?>
-                                <img src="<?= htmlspecialchars($mediaPath) ?>" class="post-media">
-                            <?php elseif (in_array($ext, ['mp4', 'webm', 'ogg'])): ?>
-                                <video class="post-media" controls>
-                                    <source src="<?= htmlspecialchars($mediaPath) ?>" type="video/<?= $ext ?>">
+                            if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif', 'webp'], true)): ?>
+                                <img src="<?= e($mediaPath) ?>" class="post-media" alt="Post media" loading="lazy">
+                            <?php elseif (in_array($ext, ['mp4', 'webm', 'ogg', 'ogv'], true)): ?>
+                                <video class="post-media" controls preload="metadata">
+                                    <source src="<?= e($mediaPath) ?>" type="video/<?= e($ext === 'ogv' ? 'ogg' : $ext) ?>">
                                 </video>
-                            <?php elseif (in_array($ext, ['mp3', 'wav', 'm4a'])): ?>
-                                <audio controls class="w-100">
-                                    <source src="<?= htmlspecialchars($mediaPath) ?>" type="audio/<?= $ext ?>">
+                            <?php elseif (in_array($ext, ['mp3', 'wav', 'm4a', 'oga'], true)): ?>
+                                <audio controls class="w-100" preload="none">
+                                    <source src="<?= e($mediaPath) ?>" type="audio/<?= e(['mp3' => 'mpeg', 'm4a' => 'mp4', 'oga' => 'ogg'][$ext] ?? $ext) ?>">
                                 </audio>
                             <?php endif;
                         endif; ?>
 
                         <div class="mt-3">
-                            <span> Likes: <?= $post['like_count'] ?></span> |
-                            <span> Comments: <?= $post['comment_count'] ?></span> |
+                            <span> Likes: <?= (int)$post['like_count'] ?></span> |
+                            <span> Comments: <?= (int)$post['comment_count'] ?></span> |
                             <span>Status:
-                                <?php if ($post['status'] == 'published'): ?>
+                                <?php if ($isPublished): ?>
                                     <span class="badge bg-primary">Published</span>
                                 <?php else: ?>
                                     <span class="badge bg-secondary">Draft</span>
@@ -411,23 +487,53 @@ $result = $conn->query($sql);
                             </span>
                         </div>
 
-                        <?php if (in_array($loggedRole, ['editor', 'superadmin'])): ?>
-                            <div class="mt-3 action-btns">
-                                <?php if ($post['status'] == 'draft'): ?>
-                                    <a href="?action=publish&id=<?= $post['id'] ?>" class="btn btn-success btn-sm">Publish</a>
-                                <?php else: ?>
-                                    <a href="?action=draft&id=<?= $post['id'] ?>" class="btn btn-warning btn-sm">Unpublish</a>
-                                <?php endif; ?>
-                                <a href="?action=delete&id=<?= $post['id'] ?>" class="btn btn-danger btn-sm"
-                                    onclick="return confirm('Delete this post?');">Delete</a>
+                        <?php if ($canModerate): ?>
+                            <div class="mt-3 action-btns d-flex flex-wrap gap-2">
+                                <form method="post" action="admin_post.php" class="d-inline">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="id" value="<?= (int)$post['id'] ?>">
+                                    <input type="hidden" name="page" value="<?= (int)$page ?>">
+                                    <?php if (!$isPublished): ?>
+                                        <input type="hidden" name="action" value="publish">
+                                        <button type="submit" class="btn btn-success btn-sm">Publish</button>
+                                    <?php else: ?>
+                                        <input type="hidden" name="action" value="draft">
+                                        <button type="submit" class="btn btn-warning btn-sm">Unpublish</button>
+                                    <?php endif; ?>
+                                </form>
+                                <form method="post" action="admin_post.php" class="d-inline"
+                                    onsubmit="return confirm('Delete this post? This cannot be undone.');">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="id" value="<?= (int)$post['id'] ?>">
+                                    <input type="hidden" name="page" value="<?= (int)$page ?>">
+                                    <input type="hidden" name="action" value="delete">
+                                    <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+                                </form>
                             </div>
                         <?php endif; ?>
                     </div>
-                <?php endwhile; ?>
+                <?php endforeach; ?>
+
+                <?php if ($totalPages > 1): ?>
+                    <nav aria-label="Post pages" class="mt-4">
+                        <ul class="pagination justify-content-center flex-wrap">
+                            <li class="page-item <?= $page <= 1 ? 'disabled' : '' ?>">
+                                <a class="page-link" href="admin_post.php?page=<?= max(1, $page - 1) ?>">Previous</a>
+                            </li>
+                            <li class="page-item disabled"><span class="page-link">Page <?= (int)$page ?> of <?= (int)$totalPages ?></span></li>
+                            <li class="page-item <?= $page >= $totalPages ? 'disabled' : '' ?>">
+                                <a class="page-link" href="admin_post.php?page=<?= min($totalPages, $page + 1) ?>">Next</a>
+                            </li>
+                        </ul>
+                    </nav>
+                <?php endif; ?>
             </div>
         </div>
     </div>
 
+    <script src="jquery-3.7.1.min.js"></script>
+    <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
     <script>
         // Sidebar toggle
         function toggleSidebar() {
@@ -441,18 +547,18 @@ $result = $conn->query($sql);
         function toggleDarkMode() {
             document.body.classList.toggle('dark-mode');
             // Save preference
-            if (document.body.classList.contains('dark-mode')) {
-                localStorage.setItem('theme', 'dark');
-            } else {
-                localStorage.setItem('theme', 'light');
-            }
+            try {
+                localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+            } catch (e) { }
         }
 
         // Load saved theme
         window.onload = function () {
-            if (localStorage.getItem('theme') === 'dark') {
-                document.body.classList.add('dark-mode');
-            }
+            try {
+                if (localStorage.getItem('theme') === 'dark') {
+                    document.body.classList.add('dark-mode');
+                }
+            } catch (e) { }
         }
         document.getElementById('searchUser').addEventListener('keyup', function () {
             const searchValue = this.value.toLowerCase().trim();

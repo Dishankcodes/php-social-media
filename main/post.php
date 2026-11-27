@@ -1,163 +1,95 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
+require_once __DIR__ . '/inc_feed_lib.php';
 
-// Redirect to login if not logged in
-if (!isset($_SESSION['user_id'])) {
-    header("Location: login.php");
-    exit;
-}
-$logged_user_id = $_SESSION['user_id'];
+// require_login() also logs out blocked/suspended accounts, so every action below
+// is only reachable by active users.
+$user_id = require_login();
+$user = db_one('SELECT id, first_name, last_name FROM users WHERE id = ?', [$user_id]) ?? ['first_name' => ''];
 
-
-$logged_email = $_SESSION['email'];
-
-// Fetch logged-in user info including status
-$userQuery = $conn->prepare("SELECT id, first_name, last_name, status FROM users WHERE email=?");
-$userQuery->bind_param("s", $logged_email);
-$userQuery->execute();
-$userResult = $userQuery->get_result();
-$user = $userResult->fetch_assoc();
-
-if (!$user) {
-    session_destroy();
-    header("Location: login.php");
-    exit;
-}
-
-$user_id = $user['id'];
-$user_status = $user['status'];
-
-// Blocked users redirected with alert
-if ($user_status === 'blocked') {
-    session_destroy();
-    echo "<script>alert('Your account is blocked.'); window.location='login.php';</script>";
-    exit;
-}
-
-// Flag for suspended users
-$is_suspended = ($user_status === 'suspended');
-
-// Handle AJAX actions
-if (isset($_POST['action'])) {
-    $action = $_POST['action'];
-
-    // Suspended users cannot create, delete, or publish posts
-    $restrictedActions = ['create_post', 'delete_post', 'publish_draft'];
-    if ($is_suspended && in_array($action, $restrictedActions)) {
-        echo json_encode([
-            'success' => false,
-            'message' => 'Your account is suspended. You cannot perform this action.'
-        ]);
-        exit;
+// Handle AJAX actions (POST to post.php)
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    // Body larger than post_max_size: PHP drops $_POST/$_FILES entirely.
+    if (!$_POST && !$_FILES && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+        feed_fail('The file is too large to upload.', 413);
     }
+    csrf_verify();
+    $action = $_POST['action'] ?? '';
 
     // Create Post
-    if ($action == 'create_post') {
-        $content = $conn->real_escape_string($_POST['post_content']);
-        $status = in_array($_POST['post_status'], ['published', 'draft']) ? $_POST['post_status'] : 'published';
-        $mediaPath = null;
+    if ($action === 'create_post') {
+        if (!rate_limit('create_post', 10, 300)) feed_fail('You are posting too fast. Please wait a few minutes.', 429);
 
-        if (!empty($_FILES['post_media']['name'])) {
-            $targetDir = "uploads/";
-            if (!is_dir($targetDir))
-                mkdir($targetDir, 0777, true);
-            $filename = time() . '_' . basename($_FILES['post_media']['name']);
-            $targetFile = $targetDir . $filename;
-            $allowedExt = ['jpg', 'jpeg', 'png', 'gif', 'mp4', 'webm', 'ogg', 'mp3', 'wav', 'm4a'];
-            $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
-            if (in_array($ext, $allowedExt)) {
-                if (move_uploaded_file($_FILES['post_media']['tmp_name'], $targetFile)) {
-                    $mediaPath = $targetFile;
-                }
-            } else {
-                echo json_encode(['error' => 'Invalid file type']);
-                exit;
-            }
+        $rawContent = $_POST['post_content'] ?? '';
+        $content = is_string($rawContent) ? feed_clean_text($rawContent, FEED_POST_MAX + 1) : '';
+        if (mb_strlen($content) > FEED_POST_MAX) feed_fail('Post is too long (max ' . FEED_POST_MAX . ' characters).');
+        $status = (($_POST['post_status'] ?? '') === 'draft') ? 'draft' : 'published';
+
+        $upload = feed_handle_media_upload($_FILES['post_media'] ?? null);
+        if (isset($upload['error'])) feed_fail($upload['error']);
+        $mediaPath = $upload['path'];
+
+        if ($content === '' && !$mediaPath) feed_fail('Write something or attach a photo, video or audio file.');
+
+        $stored = $mediaPath ? $content . FEED_MEDIA_DELIM . $mediaPath : $content;
+        try {
+            db_query('INSERT INTO posts (user_id, content, status) VALUES (?, ?, ?)', [$user_id, $stored, $status]);
+        } catch (Throwable $ex) {
+            if ($mediaPath) delete_upload($mediaPath);
+            throw $ex;
         }
-
-        $stmt = $conn->prepare("INSERT INTO posts (user_id, content, status) VALUES (?,?,?)");
-        $stmt->bind_param("iss", $user_id, $content, $status);
-        $stmt->execute();
-        $post_id = $stmt->insert_id;
-
-        if ($mediaPath) {
-            $stmt2 = $conn->prepare("UPDATE posts SET content=CONCAT(content,'||MEDIA||',?) WHERE id=?");
-            $stmt2->bind_param("si", $mediaPath, $post_id);
-            $stmt2->execute();
-        }
-
-        echo json_encode(['success' => true]);
-        exit;
+        json_response(['success' => true, 'post_id' => (int)db()->insert_id]);
     }
 
-    // Toggle Like
-    if ($action == 'toggle_like') {
-        $post_id = (int) $_POST['post_id'];
-        $check = $conn->query("SELECT * FROM post_likes WHERE post_id=$post_id AND user_id=$user_id");
-        if ($check->num_rows == 0) {
-            $conn->query("INSERT INTO post_likes (post_id,user_id) VALUES ($post_id,$user_id)");
-            $liked = true;
-        } else {
-            $conn->query("DELETE FROM post_likes WHERE post_id=$post_id AND user_id=$user_id");
-            $liked = false;
-        }
-        $likeCount = $conn->query("SELECT COUNT(*) as cnt FROM post_likes WHERE post_id=$post_id")->fetch_assoc()['cnt'];
-        echo json_encode(['liked' => $liked, 'like_count' => $likeCount]);
-        exit;
-    }
-
-    // Add Comment
-    if ($action == 'add_comment') {
-        $post_id = (int) $_POST['post_id'];
-        $comment = $conn->real_escape_string($_POST['comment']);
-        $stmt = $conn->prepare("INSERT INTO post_comments (post_id,user_id,comment) VALUES (?,?,?)");
-        $stmt->bind_param("iis", $post_id, $user_id, $comment);
-        $stmt->execute();
-        $commentsCount = $conn->query("SELECT COUNT(*) as cnt FROM post_comments WHERE post_id=$post_id")->fetch_assoc()['cnt'];
-        echo json_encode(['success' => true, 'comment_count' => $commentsCount]);
-        exit;
-    }
-
-    // Delete Post
-    if ($action == 'delete_post') {
-        $post_id = (int) $_POST['post_id'];
-        $check = $conn->query("SELECT * FROM posts WHERE id=$post_id AND user_id=$user_id");
-        if ($check->num_rows > 0) {
-            $conn->query("DELETE FROM posts WHERE id=$post_id");
-            echo json_encode(['success' => true]);
-            exit;
-        }
-        echo json_encode(['success' => false]);
-        exit;
-    }
+    if ($action === 'toggle_like') feed_action_toggle_like($user_id);
+    if ($action === 'add_comment') feed_action_add_comment($user_id, $user['first_name'] ?: 'You');
+    if ($action === 'delete_post') feed_action_delete_post($user_id);
 
     // Publish Draft
-    if ($action == 'publish_draft') {
-        $post_id = (int) $_POST['post_id'];
-        $check = $conn->query("SELECT * FROM posts WHERE id=$post_id AND user_id=$user_id AND status='draft'");
-        if ($check->num_rows > 0) {
-            $conn->query("UPDATE posts SET status='published' WHERE id=$post_id");
-            echo json_encode(['success' => true]);
-            exit;
-        }
-        echo json_encode(['success' => false]);
-        exit;
+    if ($action === 'publish_draft') {
+        $post_id = post_int('post_id');
+        $res = db_query(
+            "UPDATE posts SET status = 'published', created_at = NOW() WHERE id = ? AND user_id = ? AND status = 'draft'",
+            [$post_id, $user_id]
+        );
+        if ($res->affected_rows > 0) json_response(['success' => true]);
+        feed_fail('Draft not found.', 404);
     }
+
+    feed_fail('Unknown action.');
 }
 
-// Fetch drafts
-$draftsResult = $conn->query("SELECT * FROM posts WHERE user_id=$user_id AND status='draft' ORDER BY created_at DESC");
+// ---------------------------------------------------------------- page data
+// Shared link: post.php?post=ID shows that (published) post at the top.
+$shared_post = null;
+$shared_id = get_int('post');
+if ($shared_id > 0) {
+    $rows = db_all(
+        "SELECT p.id, p.user_id, p.content, p.created_at, u.first_name, u.last_name,
+                (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count
+           FROM posts p LEFT JOIN users u ON u.id = p.user_id
+          WHERE p.id = ? AND p.status = 'published' AND " . feed_privacy_sql('p'),
+        array_merge([$shared_id], feed_privacy_params($user_id))
+    );
+    $rows = feed_attach_extras($rows, $user_id);
+    $shared_post = $rows[0] ?? null;
+}
 
-// Fetch published posts for feed
-$postsResult = $conn->query("
-    SELECT p.*, u.first_name, u.last_name,
-    (SELECT COUNT(*) FROM post_likes WHERE post_id=p.id) as like_count
-    FROM posts p
-    JOIN users u ON u.id=p.user_id
-    WHERE p.user_id=$user_id AND p.status='published'
-    ORDER BY p.created_at DESC
-");
+// Drafts
+$drafts = db_all("SELECT id, content, created_at FROM posts WHERE user_id = ? AND status = 'draft' ORDER BY created_at DESC, id DESC", [$user_id]);
+
+// Own published posts
+$posts = db_all(
+    "SELECT p.id, p.user_id, p.content, p.created_at, u.first_name, u.last_name,
+            (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count
+       FROM posts p
+       JOIN users u ON u.id = p.user_id
+      WHERE p.user_id = ? AND p.status = 'published'
+      ORDER BY p.created_at DESC, p.id DESC",
+    [$user_id]
+);
+$posts = feed_attach_extras($posts, $user_id);
+$max_mb = round(UPLOAD_MAX_BYTES / 1048576);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -165,14 +97,10 @@ $postsResult = $conn->query("
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
+    <?= csrf_meta() ?>
     <title>Posts</title>
-    <title>Posts</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet">
-     <link rel="stylesheet" href="bootstrap.min.css">
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="jquery-3.7.1.min.js"></script>
-    <script src="bootstrap.bundle.min.js"></script>
     <style>
 
         :root {
@@ -432,7 +360,7 @@ $postsResult = $conn->query("
         body.dark-mode input[type="file"],
         body.dark-mode .comment-input {
             background: #1f2937;
-            color: black;
+            color: var(--input-text);
             border: 1px solid #374151;
         }
 
@@ -503,14 +431,14 @@ $postsResult = $conn->query("
 </head>
 
 <body>
+    <script>try { if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode'); } catch (e) {}</script>
     <div class="wrapper">
         <aside class="sidebar" id="sidebar">
-            <!-- Sidebar content remains unchanged -->
             <div class="logo">
                 <p>SocialFlow</p>
             </div>
             <nav class="menu">
-                <a href="login.php" style="color:red;"><i class="bi bi-box-arrow-right"></i><span
+                <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;"><i class="bi bi-box-arrow-right"></i><span
                         class="text">Logout</span></a>
                 <a href="feed.php"><i class="bi bi-houses"></i><span class="text">Feed</span></a>
                 <a href="post.php" class="active"><i class="bi bi-plus-circle"></i><span class="text">Posts</span></a>
@@ -525,27 +453,39 @@ $postsResult = $conn->query("
 
         <div class="main" id="main">
             <div class="topbar">
-                <button class="toggle-btn" onclick="toggleSidebar()">☰</button>
-                <h1></h1>
-                <button class="dark-mode-btn" onclick="toggleDarkMode()">🌙</button>
+                <button class="toggle-btn" onclick="toggleSidebar()" aria-label="Toggle menu">☰</button>
+                <h1 class="h4 m-0">Posts</h1>
+                <button class="dark-mode-btn" onclick="toggleDarkMode()" aria-label="Toggle dark mode">🌙</button>
             </div>
 
             <div class="container my-4">
 
+                <?php if ($shared_id > 0): ?>
+                    <h4>Shared post</h4>
+                    <?php if ($shared_post): ?>
+                        <?= feed_render_post_card($shared_post, $user_id, true) ?>
+                    <?php else: ?>
+                        <div class="alert alert-warning">This post is not available. It may have been deleted or is not published.</div>
+                    <?php endif; ?>
+                    <hr>
+                <?php endif; ?>
+
                 <h2>Create a Post</h2>
-                <?php $disabledClass = $is_suspended ? 'suspended-btn' : ''; ?>
                 <div class="card mb-4">
                     <div class="card-body">
-                        <form id="postForm" enctype="multipart/form-data">
+                        <form id="postForm" method="post" enctype="multipart/form-data">
+                            <?= csrf_field() ?>
                             <textarea name="post_content" class="form-control mb-2" placeholder="What's on your mind?"
-                                required style="min-height:80px" <?= $is_suspended ? 'disabled' : '' ?>></textarea>
-                            <input type="file" name="post_media" class="form-control mb-2" <?= $is_suspended ? 'disabled' : '' ?>>
-                            <select name="post_status" class="form-select mb-2" <?= $is_suspended ? 'disabled' : '' ?>>
+                                maxlength="<?= FEED_POST_MAX ?>" style="min-height:80px"></textarea>
+                            <input type="file" name="post_media" class="form-control mb-1"
+                                accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg,audio/mpeg,audio/wav,audio/mp4,audio/x-m4a,audio/ogg">
+                            <div class="form-text mb-2">Optional: image, video or audio, up to <?= e($max_mb) ?> MB.</div>
+                            <select name="post_status" class="form-select mb-2">
                                 <option value="published" selected>Publish</option>
                                 <option value="draft">Save as Draft</option>
                             </select>
                             <div class="text-end">
-                                <button type="submit" class="btn btn-primary <?= $disabledClass ?>">Post</button>
+                                <button type="submit" class="btn btn-primary" id="postSubmit">Post</button>
                             </div>
                         </form>
                     </div>
@@ -553,193 +493,86 @@ $postsResult = $conn->query("
 
                 <h4>My Drafts</h4>
                 <div id="draftsSection">
-                    <?php while ($draft = $draftsResult->fetch_assoc()):
-                        $parts = explode('||MEDIA||', $draft['content']);
-                        $textContent = $parts[0];
-                        $mediaPath = $parts[1] ?? null; ?>
-                        <div class="card post-card border-warning" data-postid="<?= $draft['id'] ?>">
+                    <?php if (!$drafts): ?>
+                        <p class="text-muted">No drafts.</p>
+                    <?php endif; ?>
+                    <?php foreach ($drafts as $draft):
+                        [$textContent, $mediaPath] = feed_split_content($draft['content']); ?>
+                        <div class="card post-card border-warning" data-postid="<?= (int)$draft['id'] ?>">
                             <div class="card-body position-relative">
                                 <div class="dropdown position-absolute" style="top:10px; right:10px;">
-                                    <button class="btn btn-sm btn-link p-0" data-bs-toggle="dropdown"><i
+                                    <button class="btn btn-sm btn-link p-0" type="button" data-bs-toggle="dropdown" aria-label="Draft options"><i
                                             class="bi bi-three-dots-vertical"></i></button>
                                     <ul class="dropdown-menu dropdown-menu-end">
-                                        <li><a class="dropdown-item delete-post <?= $disabledClass ?>" href="#"
-                                                data-postid="<?= $draft['id'] ?>">🗑️ Delete</a></li>
-                                        <li><a class="dropdown-item publish-draft <?= $disabledClass ?>" href="#"
-                                                data-postid="<?= $draft['id'] ?>">🚀 Publish</a></li>
+                                        <li><a class="dropdown-item delete-post" href="#"
+                                                data-postid="<?= (int)$draft['id'] ?>">🗑️ Delete</a></li>
+                                        <li><a class="dropdown-item publish-draft" href="#"
+                                                data-postid="<?= (int)$draft['id'] ?>">🚀 Publish</a></li>
                                     </ul>
                                 </div>
-                                <strong><?= htmlspecialchars($textContent) ?></strong>
-                                <?php if ($mediaPath):
-                                    $ext = strtolower(pathinfo($mediaPath, PATHINFO_EXTENSION));
-                                    if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif'])): ?>
-                                        <img src="<?= htmlspecialchars($mediaPath) ?>" class="post-media" alt="">
-                                    <?php elseif (in_array($ext, ['mp4', 'webm', 'ogg'])): ?>
-                                        <video class="post-media" controls>
-                                            <source src="<?= htmlspecialchars($mediaPath) ?>" type="video/<?= $ext ?>">
-                                        </video>
-                                    <?php elseif (in_array($ext, ['mp3', 'wav', 'm4a'])): ?>
-                                        <audio class="post-media" controls>
-                                            <source src="<?= htmlspecialchars($mediaPath) ?>" type="audio/<?= $ext ?>">
-                                        </audio>
-                                    <?php endif; endif; ?>
+                                <strong class="post-content"><?= e($textContent) ?></strong>
+                                <?= feed_render_media($mediaPath) ?>
                             </div>
                         </div>
-                    <?php endwhile; ?>
+                    <?php endforeach; ?>
                 </div>
 
                 <hr>
-                <h4>Feed</h4>
+                <h4>My Posts</h4>
                 <div id="feedSection">
-                    <?php while ($post = $postsResult->fetch_assoc()):
-                        $parts = explode('||MEDIA||', $post['content']);
-                        $textContent = $parts[0];
-                        $mediaPath = $parts[1] ?? null;
-                        $likedRes = $conn->query("SELECT * FROM post_likes WHERE post_id={$post['id']} AND user_id=$user_id");
-                        $likedClass = ($likedRes->num_rows > 0) ? 'red' : '';
-                        $heartIcon = ($likedRes->num_rows > 0) ? 'bi-heart-fill' : 'bi-heart';
-                        $commentsRes = $conn->query("SELECT c.*, u.first_name FROM post_comments c JOIN users u ON u.id=c.user_id WHERE c.post_id={$post['id']} ORDER BY c.created_at ASC");
-                        ?>
-                        <div class="card post-card" data-postid="<?= $post['id'] ?>">
-                            <div class="card-body position-relative">
-                                <div class="dropdown position-absolute" style="top:10px; right:10px;">
-                                    <button class="btn btn-sm btn-link p-0" data-bs-toggle="dropdown"><i
-                                            class="bi bi-three-dots-vertical"></i></button>
-                                    <ul class="dropdown-menu dropdown-menu-end">
-                                        <li><a class="dropdown-item delete-post <?= $disabledClass ?>" href="#"
-                                                data-postid="<?= $post['id'] ?>">🗑️ Delete</a></li>
-                                        <li><a class="dropdown-item share-post" href="#" data-postid="<?= $post['id'] ?>">🔗
-                                                Share</a></li>
-                                    </ul>
-                                </div>
-                                <strong><?= htmlspecialchars($post['first_name'] . ' ' . $post['last_name']); ?></strong>
-                                <p><?= htmlspecialchars($textContent) ?></p>
-                                <?php if ($mediaPath):
-                                    $ext = strtolower(pathinfo($mediaPath, PATHINFO_EXTENSION));
-                                    if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif'])): ?>
-                                        <img src="<?= htmlspecialchars($mediaPath) ?>" class="post-media" alt="">
-                                    <?php elseif (in_array($ext, ['mp4', 'webm', 'ogg'])): ?>
-                                        <video class="post-media" controls>
-                                            <source src="<?= htmlspecialchars($mediaPath) ?>" type="video/<?= $ext ?>">
-                                        </video>
-                                    <?php elseif (in_array($ext, ['mp3', 'wav', 'm4a'])): ?>
-                                        <audio class="post-media" controls>
-                                            <source src="<?= htmlspecialchars($mediaPath) ?>" type="audio/<?= $ext ?>">
-                                        </audio>
-                                    <?php endif; endif; ?>
-
-                                <div class="d-flex align-items-center mt-2 mb-2">
-                                    <i class="bi <?= $heartIcon ?> like-heart <?= $likedClass ?>"
-                                        data-postid="<?= $post['id'] ?>"></i>
-                                    <span class="ms-2 like-count"
-                                        data-postid="<?= $post['id'] ?>"><?= $post['like_count'] ?></span>
-                                    Likes
-                                    <span class="ms-3">💬 Comments (<?= $commentsRes->num_rows ?>)</span>
-                                </div>
-
-                                <div class="comment-section">
-                                    <?php while ($c = $commentsRes->fetch_assoc()): ?>
-                                        <div class="comment-box"><strong><?= htmlspecialchars($c['first_name']) ?>:</strong>
-                                            <?= htmlspecialchars($c['comment']) ?></div>
-                                    <?php endwhile; ?>
-                                    <div class="d-flex mt-2">
-                                        <input type="text" class="form-control me-2 comment-input"
-                                            placeholder="Write a comment..." <?= $is_suspended ? 'disabled' : '' ?>>
-                                        <button
-                                            class="btn btn-primary btn-sm add-comment <?= $disabledClass ?>">Comment</button>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    <?php endwhile; ?>
+                    <?php if (!$posts): ?>
+                        <p class="text-muted">You have not published anything yet.</p>
+                    <?php endif; ?>
+                    <?php foreach ($posts as $post): ?>
+                        <?= feed_render_post_card($post, $user_id, true) ?>
+                    <?php endforeach; ?>
                 </div>
             </div>
         </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
+    <?= feed_client_script() ?>
     <script>
+        // Publish draft
         document.addEventListener('click', function (e) {
-            if (e.target.closest('.like-heart')) {
-                const heart = e.target.closest('.like-heart');
-                const postId = heart.dataset.postid;
-                fetch('', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'action=toggle_like&post_id=' + postId })
-                    .then(r => r.json()).then(data => {
-                        const cnt = document.querySelector('.like-count[data-postid="' + postId + '"]');
-                        if (cnt) cnt.innerText = data.like_count;
-                        if (data.liked) {
-                            heart.classList.add('red'); heart.classList.remove('bi-heart'); heart.classList.add('bi-heart-fill');
-                        } else {
-                            heart.classList.remove('red'); heart.classList.remove('bi-heart-fill'); heart.classList.add('bi-heart');
-                        }
-                    });
-                return;
-            }
-            if (e.target.closest('.delete-post')) {
-                e.preventDefault();
-                const btn = e.target.closest('.delete-post');
-                if (!confirm('Are you sure you want to delete this post?')) return;
-                const postId = btn.dataset.postid;
-                const fd = new FormData(); fd.append('action', 'delete_post'); fd.append('post_id', postId);
-                fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
-                    if (data.success) { document.querySelector('.post-card[data-postid="' + postId + '"]').remove(); }
-                    else if (data.message) { alert(data.message); }
-                    else alert('Delete failed');
-                });
-                return;
-            }
-            if (e.target.closest('.share-post')) {
-                e.preventDefault();
-                const btn = e.target.closest('.share-post');
-                const postId = btn.dataset.postid;
-                const postUrl = window.location.origin + window.location.pathname + '?post=' + postId;
-                if (navigator.share) { navigator.share({ title: 'Check this post', text: 'Check this post', url: postUrl }).catch(() => { }); }
-                else { navigator.clipboard.writeText(postUrl).then(() => alert('Link copied to clipboard')); }
-                return;
-            }
-            if (e.target.closest('.add-comment')) {
-                e.preventDefault();
-                const btn = e.target.closest('.add-comment');
-                const card = btn.closest('.post-card');
-                const postId = card.dataset.postid;
-                const input = card.querySelector('.comment-input');
-                const comment = input.value.trim();
-                if (!comment) return;
-                const fd = new FormData(); fd.append('action', 'add_comment'); fd.append('post_id', postId); fd.append('comment', comment);
-                fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
-                    if (data.success) {
-                        const box = document.createElement('div'); box.className = 'comment-box';
-                        box.innerHTML = '<strong>You:</strong> ' + comment;
-                        card.querySelector('.comment-section').prepend(box);
-                        input.value = '';
-                    } else if (data.message) { alert(data.message); }
-                    else alert('Comment failed');
-                });
-                return;
-            }
-            if (e.target.closest('.publish-draft')) {
-                e.preventDefault();
-                const btn = e.target.closest('.publish-draft');
-                const postId = btn.dataset.postid;
-                const fd = new FormData(); fd.append('action', 'publish_draft'); fd.append('post_id', postId);
-                fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
+            const btn = e.target.closest('.publish-draft');
+            if (!btn) return;
+            e.preventDefault();
+            const fd = new FormData(); fd.append('action', 'publish_draft'); fd.append('post_id', btn.dataset.postid);
+            fetch(window.location.pathname, { method: 'POST', body: fd, headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } })
+                .then(r => r.json().catch(() => ({ success: false, message: 'Unexpected server response.' })))
+                .then(data => {
                     if (data.success) location.reload();
-                    else if (data.message) alert(data.message);
-                    else alert('Publish failed');
-                });
-            }
+                    else alert(data.message || data.error || 'Publish failed');
+                })
+                .catch(() => alert('Network error. Please try again.'));
         });
 
         // Handle post form submission
         document.getElementById('postForm')?.addEventListener('submit', function (e) {
             e.preventDefault();
-            const fd = new FormData(this);
+            const form = this;
+            const text = form.post_content.value.trim();
+            const file = form.post_media.files[0];
+            if (!text && !file) { alert('Write something or attach a file.'); return; }
+            if (file && file.size > <?= (int)UPLOAD_MAX_BYTES ?>) { alert('File must be under <?= e($max_mb) ?> MB.'); return; }
+            const fd = new FormData(form);
             fd.append('action', 'create_post');
-            fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
-                if (data.success) location.reload();
-                else if (data.message) alert(data.message);
-                else alert('Post failed');
-            });
+            const submit = document.getElementById('postSubmit');
+            submit.disabled = true;
+            fetch(window.location.pathname, { method: 'POST', body: fd, headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } })
+                .then(r => r.json().catch(() => ({
+                    success: false,
+                    message: r.status === 413 ? 'The file is too large to upload.' : 'Upload failed (server error ' + r.status + ').'
+                })))
+                .then(data => {
+                    if (data.success) { location.href = 'post.php'; return; }
+                    submit.disabled = false;
+                    alert(data.message || data.error || 'Post failed');
+                })
+                .catch(() => { submit.disabled = false; alert('Network error. Please try again.'); });
         });
 
         // Sidebar toggle
@@ -753,19 +586,7 @@ $postsResult = $conn->query("
         // Dark mode toggle
         function toggleDarkMode() {
             document.body.classList.toggle('dark-mode');
-            // Save preference
-            if (document.body.classList.contains('dark-mode')) {
-                localStorage.setItem('theme', 'dark');
-            } else {
-                localStorage.setItem('theme', 'light');
-            }
-        }
-
-        // Load saved theme
-        window.onload = function () {
-            if (localStorage.getItem('theme') === 'dark') {
-                document.body.classList.add('dark-mode');
-            }
+            try { localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light'); } catch (e) {}
         }
     </script>
 </body>

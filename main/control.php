@@ -1,79 +1,114 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-// --- Restrict page to logged-in admins ---
-if (!isset($_SESSION['role']) || !isset($_SESSION['adminname'])) {
-    header("Location: login.php");
-    exit();
+// --- Restrict page to logged-in admins (role re-read from DB every request) ---
+$loggedRole    = require_admin();
+$loggedAdmin   = (string)$_SESSION['adminname'];
+$loggedAdminId = (int)$_SESSION['admin_id'];
+
+csrf_protect_post();
+
+$ALLOWED_ROLES = ['superadmin', 'editor', 'viewer'];
+
+/** Number of superadmins currently in the table. */
+function ctl_superadmin_count(): int
+{
+    $r = db_one("SELECT COUNT(*) AS c FROM admins WHERE role = 'superadmin'");
+    return (int)($r['c'] ?? 0);
 }
 
-$loggedRole = $_SESSION['role']; // Role of the currently logged-in admin
-$loggedAdmin = $_SESSION['adminname']; // Name of the currently logged-in admin
+function ctl_validate_name(string $name): ?string
+{
+    if ($name === '') return 'Admin name is required.';
+    if (mb_strlen($name) > 100) return 'Admin name is too long (max 100 characters).';
+    if (!preg_match('/^[\p{L}\p{N} ._@+-]+$/u', $name)) return 'Admin name may only contain letters, numbers, spaces and . _ @ + -';
+    return null;
+}
 
-// --- Add new admin (Superadmin only) ---
-if (isset($_POST['add_admin'])) {
-    if ($loggedRole == 'superadmin') {
-        $name = trim($_POST['adminname']);
-        $password = trim($_POST['password']);
-        $role = $_POST['role'];
+function ctl_back(string $msg, ?string $error = null): void
+{
+    if ($error !== null) flash('control_error', $error);
+    redirect('control.php?msg=' . rawurlencode($msg));
+}
 
-        $stmt = $conn->prepare("INSERT INTO admins (adminname, password, role) VALUES (?, ?, ?)");
-        $stmt->bind_param("sss", $name, $password, $role);
-        $stmt->execute();
-        $stmt->close();
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    // --- Add new admin (Superadmin only) ---
+    if (isset($_POST['add_admin'])) {
+        if ($loggedRole !== 'superadmin') ctl_back('noaccess');
 
-        header("Location: control.php");
-        exit();
-    } else {
-        header("Location: control.php?msg=noaccess");
-        exit();
+        $name = post_str('adminname', 100);
+        $password = isset($_POST['password']) && is_string($_POST['password']) ? $_POST['password'] : '';
+        $role = post_str('role', 20);
+
+        if ($err = ctl_validate_name($name)) ctl_back('error', $err);
+        if (!in_array($role, $ALLOWED_ROLES, true)) ctl_back('error', 'Invalid role.');
+        if ($err = password_policy_error($password)) ctl_back('error', $err);
+        if (db_one('SELECT id FROM admins WHERE adminname = ?', [$name])) ctl_back('error', 'An admin with that name already exists.');
+
+        db_query('INSERT INTO admins (adminname, password, role) VALUES (?, ?, ?)', [$name, hash_password($password), $role]);
+        ctl_back('added');
+    }
+
+    // --- Update admin (Superadmin can update all, Editor can update non-superadmins) ---
+    if (isset($_POST['update_admin'])) {
+        if (!in_array($loggedRole, ['superadmin', 'editor'], true)) ctl_back('noaccess');
+
+        $id = post_int('id');
+        $name = post_str('adminname', 100);
+        $role = post_str('role', 20);
+
+        if ($id <= 0) ctl_back('error', 'Invalid admin.');
+        $target = db_one('SELECT id, adminname, role FROM admins WHERE id = ?', [$id]);
+        if (!$target) ctl_back('error', 'Admin not found.');
+        if ($err = ctl_validate_name($name)) ctl_back('error', $err);
+        if (!in_array($role, $ALLOWED_ROLES, true)) ctl_back('error', 'Invalid role.');
+
+        if ($loggedRole === 'editor') {
+            // Editors: no touching superadmins, no granting superadmin, no changing their own role.
+            if ($target['role'] === 'superadmin' || $role === 'superadmin') ctl_back('noaccess');
+            if ($id === $loggedAdminId && $role !== $target['role']) ctl_back('error', 'You cannot change your own role.');
+        }
+        // Never leave the system without a superadmin.
+        if ($target['role'] === 'superadmin' && $role !== 'superadmin' && ctl_superadmin_count() <= 1) {
+            ctl_back('error', 'You cannot demote the last superadmin.');
+        }
+        if (db_one('SELECT id FROM admins WHERE adminname = ? AND id <> ?', [$name, $id])) {
+            ctl_back('error', 'An admin with that name already exists.');
+        }
+
+        db_query('UPDATE admins SET adminname = ?, role = ? WHERE id = ?', [$name, $role, $id]);
+
+        // Keep our own session in sync when renaming / re-roling ourselves.
+        if ($id === $loggedAdminId) {
+            $_SESSION['adminname'] = $name;
+            $_SESSION['role'] = $role;
+        }
+        ctl_back('updated');
+    }
+
+    // --- Delete admin (POST only; Superadmin can delete all, Editor cannot delete superadmins) ---
+    if (isset($_POST['delete_admin'])) {
+        if (!in_array($loggedRole, ['superadmin', 'editor'], true)) ctl_back('noaccess');
+
+        $id = post_int('id');
+        $target = $id > 0 ? db_one('SELECT id, role FROM admins WHERE id = ?', [$id]) : null;
+        if (!$target) ctl_back('error', 'Admin not found.');
+        if ($id === $loggedAdminId) ctl_back('error', 'You cannot delete your own account.');
+        if ($loggedRole === 'editor' && $target['role'] === 'superadmin') ctl_back('noaccess');
+        if ($target['role'] === 'superadmin' && ctl_superadmin_count() <= 1) ctl_back('error', 'You cannot delete the last superadmin.');
+
+        $prof = db_one('SELECT profile_pic FROM admin_profiles WHERE admin_id = ?', [$id]);
+        db_query('DELETE FROM admin_profiles WHERE admin_id = ?', [$id]);
+        db_query('DELETE FROM admins WHERE id = ?', [$id]);
+        if ($prof) delete_upload($prof['profile_pic'] ?? null);
+        ctl_back('deleted');
     }
 }
 
-// --- Update admin (Superadmin can update all, Editor can update non-superadmins) ---
-if (isset($_POST['update_admin'])) {
-    $id = $_POST['id'];
-    $name = trim($_POST['adminname']);
-    $role = $_POST['role'];
+$controlError = flash('control_error');
 
-    $res = $conn->query("SELECT role FROM admins WHERE id=$id");
-    $row = $res->fetch_assoc();
-    $targetRole = $row['role'];
-
-    if ($loggedRole == 'superadmin' || ($loggedRole == 'editor' && $targetRole != 'superadmin')) {
-        $stmt = $conn->prepare("UPDATE admins SET adminname=?, role=? WHERE id=?");
-        $stmt->bind_param("ssi", $name, $role, $id);
-        $stmt->execute();
-        $stmt->close();
-
-        header("Location: control.php?msg=updated");
-        exit();
-    } else {
-        header("Location: control.php?msg=noaccess");
-        exit();
-    }
-}
-
-// --- Delete admin (Superadmin can delete all, Editor cannot delete superadmins) ---
-if (isset($_GET['delete'])) {
-    $id = $_GET['delete'];
-    $res = $conn->query("SELECT role FROM admins WHERE id=$id");
-    $row = $res->fetch_assoc();
-    $targetRole = $row['role'];
-
-    if ($loggedRole == 'superadmin' || ($loggedRole == 'editor' && $targetRole != 'superadmin')) {
-        $conn->query("DELETE FROM admins WHERE id=$id");
-        header("Location: control.php?msg=deleted");
-        exit();
-    } else {
-        header("Location: control.php?msg=noaccess");
-        exit();
-    }
-}
-
-// --- Fetch admins list ---
-$result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
+// --- Fetch admins list (never load password column) ---
+$admins = db_all('SELECT id, adminname, role FROM admins ORDER BY id ASC');
 ?>
 
 <!DOCTYPE html>
@@ -82,14 +117,13 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Admin Setting</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-     <link rel="stylesheet" href="bootstrap.min.css">
+    <title>Control Panel</title>
+    <?= csrf_meta() ?>
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
     <script src="jquery-3.7.1.min.js"></script>
     <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
     <style>
         @font-face {
             font-family: "bootstrap-icons";
@@ -326,7 +360,7 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
         <aside class="sidebar" id="sidebar">
             <div class="logo">SocialFlow</div>
             <nav class="menu">
-                <a href="login.php" class="logout"><i class="bi bi-box-arrow-right"></i> <span
+                <a href="logout.php?token=<?= e(csrf_token()) ?>" class="logout"><i class="bi bi-box-arrow-right"></i> <span
                         class="text">Logout</span></a>
                 <a href="admin_dashboard.php"><i class="bi bi-house-door"></i> <span class="text">Dashboard</span></a>
                 <a href="admin_user.php"><i class="bi bi-people"></i> <span class="text">Users</span></a>
@@ -346,6 +380,10 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
                 <button class="dark-mode-btn" onclick="toggleDarkMode()">🌙</button>
             </div>
 
+            <?php if ($controlError): ?>
+                <div class="alert alert-danger"><?= e($controlError) ?></div>
+            <?php endif; ?>
+
             <div class="table-responsive">
                 <table class="table table-bordered">
                     <thead>
@@ -357,43 +395,52 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
                         </tr>
                     </thead>
                     <tbody>
-                        <?php while ($row = $result->fetch_assoc()): ?>
-                            <tr
-                                class="<?= (trim(strtolower($row['adminname'])) === trim(strtolower($loggedAdmin))) ? 'active' : '' ?>">
-                                <td><?= $row['id'] ?></td>
+                        <?php if (!$admins): ?>
+                            <tr><td colspan="4" class="text-center">No admins found.</td></tr>
+                        <?php endif; ?>
+                        <?php foreach ($admins as $row): $isSelf = ((int)$row['id'] === $loggedAdminId); ?>
+                            <tr class="<?= $isSelf ? 'active' : '' ?>">
+                                <td><?= (int)$row['id'] ?></td>
                                 <td>
-                                    <?= htmlspecialchars($row['adminname']) ?>
-                                    <?php if (trim(strtolower($row['adminname'])) === trim(strtolower($loggedAdmin))): ?>
+                                    <?= e($row['adminname']) ?>
+                                    <?php if ($isSelf): ?>
                                         <span style="font-weight:bold; color:#facc15;">(You)</span>
                                     <?php endif; ?>
                                 </td>
-                                <td><?= $row['role'] ?></td>
-                                <td> <?php if ($loggedRole != 'viewer' && ($loggedRole == 'superadmin' || $row['role'] != 'superadmin')): ?>
+                                <td><?= e($row['role']) ?></td>
+                                <td> <?php if ($loggedRole !== 'viewer' && ($loggedRole === 'superadmin' || $row['role'] !== 'superadmin')): ?>
                                         <form style="display:inline;" method="post">
-                                            <input type="hidden" name="id" value="<?= $row['id'] ?>">
-                                            <input type="text" name="adminname"
-                                                value="<?= htmlspecialchars($row['adminname']) ?>" required>
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
+                                            <input type="text" name="adminname" maxlength="100"
+                                                value="<?= e($row['adminname']) ?>" required>
                                             <select name="role">
-                                                <option value="superadmin" <?= $row['role'] == 'superadmin' ? 'selected' : '' ?>>
+                                                <?php if ($loggedRole === 'superadmin'): ?>
+                                                <option value="superadmin" <?= $row['role'] === 'superadmin' ? 'selected' : '' ?>>
                                                     Superadmin</option>
-                                                <option value="editor" <?= $row['role'] == 'editor' ? 'selected' : '' ?>>Editor
+                                                <?php endif; ?>
+                                                <option value="editor" <?= $row['role'] === 'editor' ? 'selected' : '' ?>>Editor
                                                 </option>
-                                                <option value="viewer" <?= $row['role'] == 'viewer' ? 'selected' : '' ?>>Viewer
+                                                <option value="viewer" <?= $row['role'] === 'viewer' ? 'selected' : '' ?>>Viewer
                                                 </option>
                                             </select>
                                             <button class="btn btn-success btn-sm" type="submit"
                                                 name="update_admin">Update</button>
                                         </form>
-                                        <a href="control.php?delete=<?= $row['id'] ?>"
-                                            onclick="return confirm('Delete this admin?')">
-                                            <button class="btn btn-danger btn-sm">Delete</button>
-                                        </a>
+                                        <?php if (!$isSelf): ?>
+                                        <form style="display:inline;" method="post"
+                                            onsubmit="return confirm('Delete this admin?')">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
+                                            <button class="btn btn-danger btn-sm" type="submit" name="delete_admin" value="1">Delete</button>
+                                        </form>
+                                        <?php endif; ?>
                                     <?php else: ?>
                                         <span>—</span>
                                     <?php endif; ?>
                                 </td>
                             </tr>
-                        <?php endwhile; ?>
+                        <?php endforeach; ?>
                     </tbody>
                 </table>
             </div>
@@ -401,8 +448,10 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
             <?php if ($loggedRole == 'superadmin'): ?>
                 <h3>Add New Admin</h3>
                 <form method="post" class="mb-3">
-                    <input type="text" name="adminname" placeholder="Admin Name" required>
-                    <input type="text" name="password" placeholder="Password" required>
+                    <?= csrf_field() ?>
+                    <input type="text" name="adminname" placeholder="Admin Name" maxlength="100" required>
+                    <input type="password" name="password" placeholder="Password (8+ chars, letters &amp; numbers)"
+                        minlength="8" maxlength="72" autocomplete="new-password" required>
                     <select name="role">
                         <option value="superadmin">Superadmin</option>
                         <option value="editor">Editor</option>
@@ -449,6 +498,7 @@ $result = $conn->query("SELECT * FROM admins ORDER BY id ASC");
             } else if (msg === 'noaccess') {
                 alert('You do not have access to perform this action!');
             }
+            if (msg) history.replaceState(null, '', 'control.php');
         });
 
     </script>

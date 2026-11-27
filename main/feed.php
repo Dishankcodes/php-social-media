@@ -1,118 +1,47 @@
 <?php
-session_start();
-include 'db_connect.php';
-include 'notify.php';
+require_once __DIR__ . '/app.php';
+require_once __DIR__ . '/inc_feed_lib.php';
 
-if (!isset($_SESSION['user_id'])) {
-    header("Location: login.php");
-    exit;
-}
-$logged_user_id = $_SESSION['user_id'];
+$user_id = require_login();
+$user = db_one('SELECT id, first_name, last_name FROM users WHERE id = ?', [$user_id]);
+$display_name = trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? '')) ?: 'You';
 
-
-
-$logged_email = mysqli_real_escape_string($conn, $_SESSION['email']);
-
-$userQuery = mysqli_query($conn, "SELECT id, first_name, last_name FROM users WHERE email='$logged_email'");
-$user = mysqli_fetch_assoc($userQuery);
-$user_id = $user['id'] ?? 0;
-
-if (isset($_POST['action'])) {
-    $action = $_POST['action'];
-
-    if ($action == 'toggle_like') {
-
-        $post_id = (int) $_POST['post_id'];
-
-        $postOwnerRes = mysqli_query($conn, "SELECT user_id FROM posts WHERE id=$post_id");
-        $postOwner = mysqli_fetch_assoc($postOwnerRes);
-        $receiver_id = $postOwner['user_id'] ?? 0;
-
-        $check = mysqli_query($conn, "SELECT * FROM post_likes WHERE post_id=$post_id AND user_id=$user_id");
-
-        if (mysqli_num_rows($check) == 0) {
-            mysqli_query($conn, "INSERT INTO post_likes (post_id,user_id) VALUES ($post_id,$user_id)");
-            $liked = true;
-
-            addNotification($receiver_id, $user_id, 'like', $post_id, 'liked your post');
-        } else {
-            mysqli_query($conn, "DELETE FROM post_likes WHERE post_id=$post_id AND user_id=$user_id");
-            $liked = false;
-        }
-
-        // Like count
-        $likeCount = mysqli_fetch_assoc(mysqli_query($conn,
-            "SELECT COUNT(*) as cnt FROM post_likes WHERE post_id=$post_id"
-        ))['cnt'];
-
-        echo json_encode(['liked' => $liked, 'like_count' => $likeCount]);
-        exit;
-    }
-
-    if ($action == 'add_comment') {
-
-        $post_id = (int) $_POST['post_id'];
-        $comment = mysqli_real_escape_string($conn, $_POST['comment']);
-
-        mysqli_query(
-            $conn,
-            "INSERT INTO post_comments (post_id,user_id,comment) VALUES ($post_id,$user_id,'$comment')"
-        );
-
-        // Notification
-        $postOwnerRes = mysqli_query($conn, "SELECT user_id FROM posts WHERE id=$post_id");
-        $postOwner = mysqli_fetch_assoc($postOwnerRes);
-        $receiver_id = $postOwner['user_id'] ?? 0;
-
-        addNotification($receiver_id, $user_id, 'comment', $post_id, 'commented on your post');
-
-        // Comment count
-        $commentsCount = mysqli_fetch_assoc(mysqli_query($conn,
-            "SELECT COUNT(*) as cnt FROM post_comments WHERE post_id=$post_id"
-        ))['cnt'];
-
-        echo json_encode(['success' => true, 'comment_count' => $commentsCount]);
-        exit;
-    }
-
-    if ($action == 'delete_post') {
-
-        $post_id = (int) $_POST['post_id'];
-
-        $check = mysqli_query($conn, "SELECT * FROM posts WHERE id=$post_id AND user_id=$user_id");
-
-        if (mysqli_num_rows($check) > 0) {
-            mysqli_query($conn, "DELETE FROM posts WHERE id=$post_id");
-            echo json_encode(['success' => true]);
-            exit;
-        }
-
-        echo json_encode(['success' => false]);
-        exit;
-    }
+// ---------------------------------------------------------------- AJAX actions (POST to feed.php)
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    csrf_verify();
+    $action = $_POST['action'] ?? '';
+    if ($action === 'toggle_like') feed_action_toggle_like($user_id);
+    if ($action === 'add_comment') feed_action_add_comment($user_id, $user['first_name'] ?? 'You');
+    if ($action === 'delete_post') feed_action_delete_post($user_id);
+    feed_fail('Unknown action.');
 }
 
-$postsResult = mysqli_query($conn, "
-    SELECT p.*, u.first_name, u.last_name,
-           (SELECT COUNT(*) FROM post_likes WHERE post_id=p.id) AS like_count,
-           (SELECT COUNT(*) FROM post_comments WHERE post_id=p.id) AS comment_count
-    FROM posts p
-    JOIN users u ON u.id=p.user_id
-    WHERE p.status='published'
-    ORDER BY p.created_at DESC
-");
-
+// ---------------------------------------------------------------- page data (paginated)
+$page = min(10000, max(1, get_int('page', 1))); // cap: huge ?page= would overflow OFFSET into a float
+$offset = ($page - 1) * FEED_PAGE_SIZE;
+$posts = db_all(
+    "SELECT p.id, p.user_id, p.content, p.created_at, u.first_name, u.last_name,
+            (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count
+       FROM posts p
+       JOIN users u ON u.id = p.user_id
+      WHERE p.status = 'published' AND " . feed_privacy_sql('p') . "
+      ORDER BY p.created_at DESC, p.id DESC
+      LIMIT ? OFFSET ?",
+    array_merge(feed_privacy_params($user_id), [FEED_PAGE_SIZE + 1, $offset])
+);
+$has_more = count($posts) > FEED_PAGE_SIZE;
+$posts = feed_attach_extras(array_slice($posts, 0, FEED_PAGE_SIZE), $user_id);
 ?>
-
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <?= csrf_meta() ?>
   <title>Feed</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet">
+  <link rel="stylesheet" href="bootstrap.min.css">
+  <link rel="stylesheet" href="bootstrap-icons.css">
   <style>
     body {
       margin: 0;
@@ -439,19 +368,22 @@ $postsResult = mysqli_query($conn, "
         font-size: 13px;
       }
     }
-  </style>
 
+    .post-card .card-body { position: relative; }
+    .like-heart { cursor: pointer; font-size: 1.2rem; }
+    .empty-feed { text-align: center; color: #6b7280; margin: 40px auto; max-width: 500px; }
   </style>
 </head>
 
 <body>
+  <script>try { if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode'); } catch (e) {}</script>
   <div class="wrapper">
     <aside class="sidebar" id="sidebar">
       <div class="logo">
         <p>SocialFlow</p>
       </div>
       <nav class="menu">
-        <a href="login.php" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
+        <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
             class="text">Logout</span> </a>
         <a href="feed.php" class="active"><i class="bi bi-houses" aria-hidden="true"></i><span
             class="text">Feed</span></a>
@@ -477,66 +409,38 @@ $postsResult = mysqli_query($conn, "
       </div>
 
       <div id="feedSection">
-        <?php while ($post = $postsResult->fetch_assoc()):
-          $parts = explode('||MEDIA||', $post['content']);
-          $textContent = $parts[0];
-          $mediaPath = $parts[1] ?? null;
-          $likedRes = $conn->query("SELECT * FROM post_likes WHERE post_id={$post['id']} AND user_id=$user_id");
-          $likedClass = ($likedRes->num_rows > 0) ? 'red' : '';
-          $heartIcon = ($likedRes->num_rows > 0) ? 'bi-heart-fill' : 'bi-heart';
-          $commentsRes = $conn->query("SELECT c.*, u.first_name FROM post_comments c JOIN users u ON u.id=c.user_id WHERE c.post_id={$post['id']} ORDER BY c.created_at ASC");
-          ?>
-          <div class="card post-card" data-postid="<?= $post['id'] ?>">
-            <div class="card-body">
-              <?php if ($post['user_id'] == $user_id): ?>
-                <div class="dropdown position-absolute" style="top:10px; right:10px;">
-                  <button class="btn btn-sm btn-link p-0" data-bs-toggle="dropdown"><i
-                      class="bi bi-three-dots-vertical"></i></button>
-                  <ul class="dropdown-menu dropdown-menu-end">
-                    <li><a class="dropdown-item delete-post" href="#" data-postid="<?= $post['id'] ?>">Delete</a></li>
-                  </ul>
-                </div>
-              <?php endif; ?>
-              <strong><?= htmlspecialchars($post['first_name'] . ' ' . $post['last_name']) ?></strong>
-              <p><?= htmlspecialchars($textContent) ?></p>
-              <?php if ($mediaPath):
-                $ext = strtolower(pathinfo($mediaPath, PATHINFO_EXTENSION));
-                if (in_array($ext, ['jpg', 'jpeg', 'png', 'gif'])): ?>
-                  <img src="<?= htmlspecialchars($mediaPath) ?>" class="post-media" alt="">
-                <?php elseif (in_array($ext, ['mp4', 'webm', 'ogg'])): ?>
-                  <video class="post-media" controls>
-                    <source src="<?= htmlspecialchars($mediaPath) ?>" type="video/<?= $ext ?>">
-                  </video>
-                <?php elseif (in_array($ext, ['mp3', 'wav', 'm4a'])): ?>
-                  <audio class="post-media" controls>
-                    <source src="<?= htmlspecialchars($mediaPath) ?>" type="audio/<?= $ext ?>">
-                  </audio>
-                <?php endif; endif; ?>
-              <div class="d-flex align-items-center mt-2 mb-2">
-                <i class="bi <?= $heartIcon ?> like-heart <?= $likedClass ?>" data-postid="<?= $post['id'] ?>"></i>
-                <span class="ms-2 like-count" data-postid="<?= $post['id'] ?>"><?= $post['like_count'] ?></span> Likes
-                <span class="ms-3">💬 Comments (<?= $post['comment_count'] ?>)</span>
-              </div>
-              <div class="comment-section">
-                <?php while ($c = $commentsRes->fetch_assoc()): ?>
-                  <div class="comment-box"><strong><?= htmlspecialchars($c['first_name']) ?>:</strong>
-                    <span><?= htmlspecialchars($c['comment']) ?></span>
-                  </div>
-                <?php endwhile; ?>
-                <div class="d-flex mt-2">
-                  <input type="text" class="form-control me-2 comment-input" placeholder="Write a comment...">
-                  <button class="btn btn-primary btn-sm add-comment">Comment</button>
-                </div>
-              </div>
-            </div>
+        <?php if (!$posts): ?>
+          <div class="empty-feed">
+            <?php if ($page > 1): ?>
+              <p>No more posts.</p>
+              <a href="feed.php" class="btn btn-outline-primary btn-sm">Back to latest</a>
+            <?php else: ?>
+              <p>No posts yet. Be the first to share something!</p>
+              <a href="post.php" class="btn btn-primary btn-sm">Create a post</a>
+            <?php endif; ?>
           </div>
-        <?php endwhile; ?>
+        <?php endif; ?>
+        <?php foreach ($posts as $post): ?>
+          <?= feed_render_post_card($post, $user_id, true) ?>
+        <?php endforeach; ?>
       </div>
-      </main>
+
+      <?php if ($page > 1 || $has_more): ?>
+        <nav class="d-flex justify-content-center gap-2 my-4" aria-label="Feed pages">
+          <?php if ($page > 1): ?>
+            <a class="btn btn-outline-secondary btn-sm" href="feed.php?page=<?= $page - 1 ?>">&larr; Newer posts</a>
+          <?php endif; ?>
+          <?php if ($has_more): ?>
+            <a class="btn btn-outline-primary btn-sm" href="feed.php?page=<?= $page + 1 ?>">Older posts &rarr;</a>
+          <?php endif; ?>
+        </nav>
+      <?php endif; ?>
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="bootstrap.bundle.min.js"></script>
+  <?= csrf_script() ?>
+  <?= feed_client_script() ?>
   <script>
     // Sidebar toggle
     function toggleSidebar() {
@@ -553,65 +457,13 @@ $postsResult = mysqli_query($conn, "
       localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
     }
 
-    // Load saved theme
-    window.onload = function () {
-      if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode');
-    }
-
-    // Event delegation
-    document.addEventListener('click', function (e) {
-      // Like toggle
-      if (e.target.closest('.like-heart')) {
-        const heart = e.target.closest('.like-heart');
-        const postId = heart.dataset.postid;
-        fetch('', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'action=toggle_like&post_id=' + postId })
-          .then(r => r.json()).then(data => {
-            const cnt = document.querySelector('.like-count[data-postid="' + postId + '"]');
-            if (cnt) cnt.innerText = data.like_count;
-            if (data.liked) { heart.classList.add('red'); heart.classList.remove('bi-heart'); heart.classList.add('bi-heart-fill'); }
-            else { heart.classList.remove('red'); heart.classList.remove('bi-heart-fill'); heart.classList.add('bi-heart'); }
-          });
-        return;
-      }
-
-      // Delete post
-      if (e.target.closest('.delete-post')) {
-        e.preventDefault();
-        if (!confirm('Are you sure?')) return;
-        const postId = e.target.closest('.delete-post').dataset.postid;
-        const fd = new FormData(); fd.append('action', 'delete_post'); fd.append('post_id', postId);
-        fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
-          if (data.success) {
-            const card = document.querySelector('.post-card[data-postid="' + postId + '"]');
-            if (card) card.remove();
-          } else alert('Delete failed');
-        });
-        return;
-      }
-
-      // Add comment
-      if (e.target.closest('.add-comment')) {
-        e.preventDefault();
-        const card = e.target.closest('.post-card');
-        const postId = card.dataset.postid;
-        const input = card.querySelector('.comment-input');
-        const comment = input.value.trim();
-        if (!comment) return;
-        const fd = new FormData(); fd.append('action', 'add_comment'); fd.append('post_id', postId); fd.append('comment', comment);
-        fetch('', { method: 'POST', body: fd }).then(r => r.json()).then(data => {
-          if (data.success) location.reload();
-        });
-        return;
-      }
-    });
-
-    // --- Live User Search ---
-    document.getElementById('searchUser').addEventListener('keyup', function () {
+    // --- Live filter of loaded posts by author name ---
+    document.getElementById('searchUser').addEventListener('input', function () {
       const searchValue = this.value.toLowerCase();
       const posts = document.querySelectorAll('.post-card');
 
       posts.forEach(post => {
-        const username = post.querySelector('strong')?.innerText.toLowerCase() || '';
+        const username = post.querySelector('.post-author')?.innerText.toLowerCase() || '';
         post.style.display = username.includes(searchValue) ? '' : 'none';
       });
     });

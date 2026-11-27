@@ -1,96 +1,85 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-// Total Users
-$userQuery = "SELECT COUNT(*) as total_users FROM users";
-$userResult = mysqli_query($conn, $userQuery);
-$userRow = mysqli_fetch_assoc($userResult);
-$totalUsers = $userRow['total_users'];
+// Any admin role may view the dashboard (read-only page).
+$adminRole = require_admin(['superadmin', 'editor', 'viewer']);
 
-$postQuery = "SELECT COUNT(*) as total_post from posts";
-$postResult = mysqli_query($conn, $postQuery);
-$postRow = mysqli_fetch_assoc($postResult);
-$totalPosts = $postRow["total_post"];
+/** Run a COUNT-style query safely; returns 0 on failure (missing table etc.). */
+function dash_count(string $sql, array $params = []): int
+{
+  try {
+    $row = db_one($sql, $params);
+    return $row ? (int) array_values($row)[0] : 0;
+  } catch (Throwable $e) {
+    error_log('[SocialFlow] dashboard count failed: ' . $e->getMessage());
+    return 0;
+  }
+}
 
+/** Run a GROUP BY query returning [key => count]; empty array on failure. */
+function dash_group(string $sql): array
+{
+  $out = [];
+  try {
+    foreach (db_all($sql) as $r) {
+      $out[strtolower((string) $r['k'])] = (int) $r['c'];
+    }
+  } catch (Throwable $e) {
+    error_log('[SocialFlow] dashboard group failed: ' . $e->getMessage());
+  }
+  return $out;
+}
 
-// Active Users 
-$activeQuery = "SELECT COUNT(*) as active_now FROM users WHERE status=1";
-$activeResult = mysqli_query($conn, $activeQuery);
-$activeRow = mysqli_fetch_assoc($activeResult);
-$activeNow = $activeRow['active_now'];
+$totalUsers = dash_count('SELECT COUNT(*) FROM users');
+$totalPosts = dash_count('SELECT COUNT(*) FROM posts');
+$totalFeedback = dash_count('SELECT COUNT(*) FROM feedback');
+$todaySignups = dash_count('SELECT COUNT(*) FROM users WHERE created_at >= CURDATE()');
 
-// Total Feedback
-$feedbackQuery = "SELECT COUNT(*) as total_feedback FROM feedback";
-$feedbackResult = mysqli_query($conn, $feedbackQuery);
-$feedbackRow = mysqli_fetch_assoc($feedbackResult);
-$totalFeedback = $feedbackRow['total_feedback'];
+// User status breakdown (statuses are strings: active / suspended / blocked)
+$statusCounts = dash_group('SELECT status AS k, COUNT(*) AS c FROM users GROUP BY status');
+$activeNow = $statusCounts['active'] ?? 0;
+$suspendedUsers = $statusCounts['suspended'] ?? 0;
+$blockedUsers = $statusCounts['blocked'] ?? 0;
 
 // Feedback star breakdown
+$ratingCounts = dash_group('SELECT rating AS k, COUNT(*) AS c FROM feedback GROUP BY rating');
 $starsBreakdown = [];
 for ($i = 1; $i <= 5; $i++) {
-  $starQuery = "SELECT COUNT(*) as count FROM feedback WHERE rating=$i";
-  $starResult = mysqli_query($conn, $starQuery);
-  $starRow = mysqli_fetch_assoc($starResult);
-  $starsBreakdown[$i] = $starRow['count'];
+  $starsBreakdown[$i] = $ratingCounts[(string) $i] ?? 0;
 }
 
 // Admin counts
-$totalAdmins = $conn->query("SELECT COUNT(*) as total FROM admins")->fetch_assoc()['total'];
-$totalSuperadmin = $conn->query("SELECT COUNT(*) as total FROM admins WHERE role='superadmin'")->fetch_assoc()['total'];
-$totalEditor = $conn->query("SELECT COUNT(*) as total FROM admins WHERE role='editor'")->fetch_assoc()['total'];
-$totalViewer = $conn->query("SELECT COUNT(*) as total FROM admins WHERE role='viewer'")->fetch_assoc()['total'];
+$roleCounts = dash_group('SELECT role AS k, COUNT(*) AS c FROM admins GROUP BY role');
+$totalAdmins = array_sum($roleCounts);
+$totalSuperadmin = $roleCounts['superadmin'] ?? 0;
+$totalEditor = $roleCounts['editor'] ?? 0;
+$totalViewer = $roleCounts['viewer'] ?? 0;
 
-// Suspended Users
-$suspendedUserQuery = "SELECT COUNT(*) AS suspended_users FROM users WHERE status = 'suspended'";
-$suspendedUserResult = mysqli_query($conn, $suspendedUserQuery);
-$suspendedRow = mysqli_fetch_assoc($suspendedUserResult);
-$suspendedUsers = $suspendedRow['suspended_users'];
-
-$blockedQuery = "SELECT COUNT(*) as blocked_users FROM users WHERE status='blocked'";
-$blockedResult = mysqli_query($conn, $blockedQuery);
-$blockedRow = mysqli_fetch_assoc($blockedResult);
-$blockedUsers = $blockedRow['blocked_users'];
-// New Signups Today
-$newSignupQuery = "SELECT COUNT(*) AS today_signups FROM users WHERE DATE(created_at) = CURDATE()";
-$newSignupResult = mysqli_query($conn, $newSignupQuery);
-$newSignupRow = mysqli_fetch_assoc($newSignupResult);
-$todaySignups = $newSignupRow['today_signups'];
-
-// Recent user registrations
-$userActivity = "
-  SELECT CONCAT(first_name, ' ', last_name) AS name, 'Created an account' AS action, created_at AS time
-  FROM users";
-
-// Recent posts
-$postActivity = "
- SELECT CONCAT(u.first_name, ' ', u.last_name) AS name, 
-         'Posted something' AS action, 
-         p.created_at AS time FROM posts p JOIN users u ON p.user_id = u.id ";
-
-// Recent feedback 
-$feedbackActivity = "
-  SELECT f.full_name AS name, 
-         'Gave feedback' AS action, 
-         f.created_at AS time
-  FROM feedback f
-";
-
-// Admin actions
-$adminAction = "
-SELECT 
-    COALESCE(p.full_name, a.adminname) AS name, 
-    'New Admin Added By Superadmin' AS action, 
-    a.created_at AS time
-FROM admins a
-LEFT JOIN admin_profiles p ON p.admin_id = a.id";
-
-
-// Combine and order
-$combinedQuery = "SELECT * FROM (  $userActivity UNION ALL $postActivity UNION ALL $feedbackActivity UNION ALL $adminAction ) AS combined
-     ORDER BY time DESC LIMIT 15 ";
-
-$activityResult = mysqli_query($conn, $combinedQuery);
+// Recent activity: each source fetched separately (bounded, no cross-table collation issues), merged in PHP.
+$activitySources = [
+  "SELECT CONCAT(first_name, ' ', last_name) AS name, 'Created an account' AS action, created_at AS time
+     FROM users WHERE created_at IS NOT NULL ORDER BY created_at DESC LIMIT 15",
+  "SELECT CONCAT(u.first_name, ' ', u.last_name) AS name, 'Posted something' AS action, p.created_at AS time
+     FROM posts p JOIN users u ON p.user_id = u.id WHERE p.created_at IS NOT NULL ORDER BY p.created_at DESC LIMIT 15",
+  "SELECT full_name AS name, 'Gave feedback' AS action, created_at AS time
+     FROM feedback WHERE created_at IS NOT NULL ORDER BY created_at DESC LIMIT 15",
+  "SELECT COALESCE(p.full_name, a.adminname) AS name, 'Admin account created' AS action, a.created_at AS time
+     FROM admins a LEFT JOIN admin_profiles p ON p.admin_id = a.id WHERE a.created_at IS NOT NULL ORDER BY a.created_at DESC LIMIT 15",
+];
+$activities = [];
+$activityError = false;
+foreach ($activitySources as $sql) {
+  try {
+    foreach (db_all($sql) as $row) {
+      $activities[] = $row;
+    }
+  } catch (Throwable $e) {
+    $activityError = true;
+    error_log('[SocialFlow] dashboard activity query failed: ' . $e->getMessage());
+  }
+}
+usort($activities, fn($a, $b) => strcmp((string) $b['time'], (string) $a['time']));
+$activities = array_slice($activities, 0, 15);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -100,13 +89,9 @@ $activityResult = mysqli_query($conn, $combinedQuery);
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Admin Dashboard</title>
 
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  <?= csrf_meta() ?>
+  <link rel="stylesheet" href="bootstrap.min.css">
   <link rel="stylesheet" href="bootstrap-icons.css">
-  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-   <link rel="stylesheet" href="bootstrap.min.css">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="jquery-3.7.1.min.js"></script>
-    <script src="bootstrap.bundle.min.js"></script>
   <style>
     @font-face {
       font-family: "bootstrap-icons";
@@ -315,7 +300,8 @@ $activityResult = mysqli_query($conn, $combinedQuery);
         <p>SocialFlow</p>
       </div>
       <nav class="menu">
-        <a href="login.php" class="logout"><i class="bi bi-box-arrow-right"></i> <span class="text">Logout</span></a>
+        <a href="logout.php?token=<?= e(csrf_token()) ?>" class="logout"><i class="bi bi-box-arrow-right"></i> <span
+            class="text">Logout</span></a>
         <a href="admin_dashboard.php" class="active"><i class="bi bi-house-door"></i> <span
             class="text">Dashboard</span></a>
         <a href="admin_user.php"><i class="bi bi-people"></i> <span class="text">Users</span></a>
@@ -352,7 +338,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                   <span class="fw-medium">Total Users</span>
                   <i class="bi bi-people-fill text-primary"></i>
                 </div>
-                <div class="stat-value"><?php echo htmlspecialchars($totalUsers); ?></div>
+                <div class="stat-value"><?= (int) $totalUsers ?></div>
               </div>
             </a>
           </div>
@@ -364,7 +350,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                   <span class="fw-medium">Total Posts</span>
                   <i class="bi bi-chat-dots-fill text-success"></i>
                 </div>
-                <div class="stat-value"><?php echo htmlspecialchars($totalPosts); ?></div>
+                <div class="stat-value"><?= (int) $totalPosts ?></div>
               </div>
             </a>
           </div>
@@ -377,9 +363,9 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                   <span>Manage Users</span>
                   <i class="bi bi-slash-circle text-danger"></i>
                 </div>
-                <small class="text-muted">Activate: <?= $activeNow ?></small>
-                <small class="text-muted">Suspended: <?= $suspendedUsers ?></small>
-                <small class="text-muted">Blocked: <?= $blockedUsers ?></small>
+                <small class="text-muted">Active: <?= (int) $activeNow ?></small>
+                <small class="text-muted">Suspended: <?= (int) $suspendedUsers ?></small>
+                <small class="text-muted">Blocked: <?= (int) $blockedUsers ?></small>
               </div>
             </a>
           </div>
@@ -393,7 +379,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                   <i class="bi bi-person-plus-fill text-success"></i>
 
                 </div>
-                <div class="stat-value"><?php echo $todaySignups; ?></div>
+                <div class="stat-value"><?= (int) $todaySignups ?></div>
               </div>
             </a>
           </div>
@@ -407,10 +393,10 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                 <h5 class="fw-bold">Feedback Summary</h5>
                 <p class="text-muted">Total feedbacks and star ratings</p>
                 <div class="mt-3">
-                  <p><strong>Total Feedbacks:</strong> <?php echo $totalFeedback; ?></p>
+                  <p><strong>Total Feedbacks:</strong> <?= (int) $totalFeedback ?></p>
                   <ul>
                     <?php for ($i = 5; $i >= 1; $i--): ?>
-                      <li><?php echo $i; ?> Star: <?php echo $starsBreakdown[$i]; ?></li>
+                      <li><?= $i ?> Star: <?= (int) $starsBreakdown[$i] ?></li>
                     <?php endfor; ?>
                   </ul>
                 </div>
@@ -419,38 +405,40 @@ $activityResult = mysqli_query($conn, $combinedQuery);
           </div>
 
 
-          <!-- Recent Activity (dummy for now) -->
+          <!-- Recent Activity -->
           <div class="col-md-6">
             <div class="card p-3">
               <h5 class="fw-bold">Recent Activity</h5>
               <p class="text-muted">Latest actions on your platform</p>
               <div id="activity-list" class="mt-3">
                 <?php
-                if (!$activityResult) {
-                  echo "<p class='text-danger'>SQL Error: " . mysqli_error($conn) . "</p>";
-                } elseif (mysqli_num_rows($activityResult) > 0) {
-                  while ($act = mysqli_fetch_assoc($activityResult)) {
+                if ($activityError && !$activities) {
+                  echo "<p class='text-danger'>Recent activity could not be loaded right now.</p>";
+                } elseif ($activities) {
+                  foreach ($activities as $act) {
+                    $ts = !empty($act['time']) ? strtotime((string) $act['time']) : false;
+                    $when = $ts ? date('M d, Y h:i A', $ts) : '-';
 
                     // assign icons
                     $icon = '';
-                    if (stripos($act['action'], 'post') !== false)
+                    if (stripos($act['action'], 'admin') !== false)
+                      $icon = '<i class="bi bi-shield-lock me-2" style="color:#6d28d9"></i>';
+                    elseif (stripos($act['action'], 'post') !== false)
                       $icon = '<i class="bi bi-chat-left-text text-primary me-2"></i>';
                     elseif (stripos($act['action'], 'feedback') !== false)
                       $icon = '<i class="bi bi-star text-warning me-2"></i>';
                     elseif (stripos($act['action'], 'account') !== false)
                       $icon = '<i class="bi bi-person-plus text-success me-2"></i>';
-                    elseif (stripos($act['action'], 'admin') !== false)
-                      $icon = '<i class="bi bi-shield-lock text-purple me-2"></i>';
                     elseif (stripos($act['action'], 'block') !== false)
                       $icon = '<i class="bi bi-slash-circle text-danger me-2"></i>';
 
                     echo '
       <div class="d-flex justify-content-between align-items-center border-bottom py-2">
         <div>
-          <p class="fw-medium mb-0">' . $icon . htmlspecialchars($act['name']) . '</p>
-          <p class="text-muted small mb-0">' . htmlspecialchars($act['action']) . '</p>
+          <p class="fw-medium mb-0">' . $icon . e($act['name'] ?? '') . '</p>
+          <p class="text-muted small mb-0">' . e($act['action']) . '</p>
         </div>
-        <span class="text-muted small">' . date('M d, Y h:i A', strtotime($act['time'])) . '</span>
+        <span class="text-muted small">' . e($when) . '</span>
       </div>';
                   }
                 } else {
@@ -473,7 +461,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
                 <i class="bi bi-gear-fill fs-2 text-primary"></i>
               </div>
               <h6>Total Admins</h6>
-              <div class="stat-value"><?= $totalAdmins ?></div>
+              <div class="stat-value"><?= (int) $totalAdmins ?></div>
             </div>
           </a>
         </div>
@@ -483,7 +471,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
               <i class="bi bi-person-badge-fill fs-2"></i>
             </div>
             <h6>Superadmins</h6>
-            <div class="stat-value"><?= $totalSuperadmin ?></div>
+            <div class="stat-value"><?= (int) $totalSuperadmin ?></div>
           </div>
         </div>
         <div class="col-md-3">
@@ -492,7 +480,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
               <i class="bi bi-person-lines-fill fs-2"></i>
             </div>
             <h6>Editors</h6>
-            <div class="stat-value"><?= $totalEditor ?></div>
+            <div class="stat-value"><?= (int) $totalEditor ?></div>
           </div>
         </div>
         <div class="col-md-3">
@@ -501,7 +489,7 @@ $activityResult = mysqli_query($conn, $combinedQuery);
               <i class="bi bi-person-fill fs-2"></i>
             </div>
             <h6>Viewers</h6>
-            <div class="stat-value"><?= $totalViewer ?></div>
+            <div class="stat-value"><?= (int) $totalViewer ?></div>
           </div>
         </div>
       </div>
@@ -510,6 +498,9 @@ $activityResult = mysqli_query($conn, $combinedQuery);
     </div>
   </div>
 
+  <script src="jquery-3.7.1.min.js"></script>
+  <script src="bootstrap.bundle.min.js"></script>
+  <?= csrf_script() ?>
   <script>
     function toggleSidebar() {
       const sidebar = document.getElementById('sidebar');
@@ -519,16 +510,16 @@ $activityResult = mysqli_query($conn, $combinedQuery);
     }
     function toggleDarkMode() {
       document.body.classList.toggle('dark-mode');
-      if (document.body.classList.contains('dark-mode')) {
-        localStorage.setItem('theme', 'dark');
-      } else {
-        localStorage.setItem('theme', 'light');
-      }
+      try {
+        localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+      } catch (e) { }
     }
     window.onload = function () {
-      if (localStorage.getItem('theme') === 'dark') {
-        document.body.classList.add('dark-mode');
-      }
+      try {
+        if (localStorage.getItem('theme') === 'dark') {
+          document.body.classList.add('dark-mode');
+        }
+      } catch (e) { }
     }
     function userr() {
       window.location.href = 'admin_user.php';

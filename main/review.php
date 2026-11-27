@@ -1,32 +1,33 @@
 <?php
-session_start();
-include 'db_connect.php'; // Connect to database
+require_once __DIR__ . '/app.php';
 
-// Check if admin is logged in
-if (!isset($_SESSION['adminname'])) {
-    header("Location: login.php");
-    exit;
-}
+// Any admin may view reviews; only superadmin/editor may delete. Role is re-read from DB.
+$loggedRole = require_admin();
+$canDelete  = in_array($loggedRole, ['superadmin', 'editor'], true);
 
-// Fetch all feedback from DB
-$sql = "SELECT * FROM feedback ORDER BY created_at DESC";
-$result = mysqli_query($conn, $sql);
-
-
+csrf_protect_post();
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
-    $id = intval($_POST['id']);
-    $sql = "DELETE FROM feedback WHERE id = $id";
-    if (mysqli_query($conn, $sql)) {
-        header("Location: review.php?msg=deleted");
-    } else {
-        header("Location: review.php?error=Unable to delete");
+    if (!$canDelete) {
+        flash('review_error', 'Your role is read-only; you cannot delete reviews.');
+        redirect('review.php');
     }
-    exit;
+    $id = post_int('id');
+    $stmt = $id > 0 ? db_query('DELETE FROM feedback WHERE id = ?', [$id]) : null;
+    if ($stmt && $stmt->affected_rows > 0) {
+        flash('review_success', 'Review deleted.');
+    } else {
+        flash('review_error', 'Unable to delete that review (it may already be gone).');
+    }
+    redirect('review.php');
 }
+
+$reviewError   = flash('review_error');
+$reviewSuccess = flash('review_success');
+
+// Fetch all feedback from DB (after handling POST)
+$feedbackRows = db_all('SELECT id, full_name, email, rating, review, created_at FROM feedback ORDER BY created_at DESC, id DESC');
 ?>
-
-
 <!DOCTYPE html>
 <html lang="en">
 
@@ -34,13 +35,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Admin Review</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-     <link rel="stylesheet" href="bootstrap.min.css">
+    <?= csrf_meta() ?>
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
     <script src="jquery-3.7.1.min.js"></script>
     <script src="bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
     <style>
         @font-face {
             font-family: "bootstrap-icons";
@@ -270,7 +270,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
                 <p>SocialFlow</p>
             </div>
             <nav class="menu">
-                <a href="login.php" class="logout"><i class="bi bi-box-arrow-right"></i> <span
+                <a href="logout.php?token=<?= e(csrf_token()) ?>" class="logout"><i class="bi bi-box-arrow-right"></i> <span
                         class="text">Logout</span></a>
                 <a href="admin_dashboard.php"><i class="bi bi-house-door"></i> <span class="text">Dashboard</span></a>
                 <a href="admin_user.php"><i class="bi bi-people"></i> <span class="text">Users</span></a>
@@ -293,6 +293,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
             </div>
             <div class="container">
                 <h2>All Feedback</h2>
+                <?php if ($reviewError): ?>
+                    <div class="alert alert-danger"><?= e($reviewError) ?></div>
+                <?php endif; ?>
+                <?php if ($reviewSuccess): ?>
+                    <div class="alert alert-success"><?= e($reviewSuccess) ?></div>
+                <?php endif; ?>
                 <table>
                     <thead>
                         <tr>
@@ -304,15 +310,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
                         </tr>
                     </thead>
                     <tbody>
-                        <?php if (mysqli_num_rows($result) > 0): ?>
-                            <?php while ($row = mysqli_fetch_assoc($result)): ?>
+                        <?php if ($feedbackRows): ?>
+                            <?php foreach ($feedbackRows as $row): $stars = max(0, min(5, (int)$row['rating'])); ?>
                                 <tr style="position: relative;">
-                                    <td><?= htmlspecialchars($row['full_name']) ?></td>
-                                    <td><?= htmlspecialchars($row['email']) ?></td>
-                                    <td><?= str_repeat('★', $row['rating']) . str_repeat('☆', 5 - $row['rating']) ?></td>
-                                    <td><?= htmlspecialchars($row['review']) ?></td>
+                                    <td><?= e($row['full_name']) ?></td>
+                                    <td><?= $row['email'] !== '' ? e($row['email']) : '<span class="text-muted">(deleted account)</span>' ?></td>
+                                    <td title="<?= $stars ?>/5"><?= str_repeat('★', $stars) . str_repeat('☆', 5 - $stars) ?></td>
+                                    <td><?= nl2br(e($row['review'])) ?></td>
                                     <td style="position: relative; white-space: nowrap;">
-                                        <?= $row['created_at'] ?>
+                                        <?= e($row['created_at']) ?>
+                                        <?php if ($canDelete): ?>
                                         <div class="dropdown"
                                             style="display:inline-block; position: absolute; right: 10px; top: 50%; transform: translateY(-50%);">
                                             <button class="btn btn-sm btn-light" type="button" data-bs-toggle="dropdown"
@@ -323,7 +330,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
                                                 <li>
                                                     <form method="POST" action="review.php"
                                                         onsubmit="return confirm('Delete this review?');">
-                                                        <input type="hidden" name="id" value="<?= $row['id'] ?>">
+                                                        <?= csrf_field() ?>
+                                                        <input type="hidden" name="id" value="<?= (int)$row['id'] ?>">
                                                         <button type="submit" class="dropdown-item text-danger">
                                                             <i class="bi bi-trash"></i> Delete
                                                         </button>
@@ -331,13 +339,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
                                                 </li>
                                             </ul>
                                         </div>
+                                        <?php endif; ?>
                                     </td>
 
                                 </tr>
-                            <?php endwhile; ?>
+                            <?php endforeach; ?>
                         <?php else: ?>
                             <tr>
-                                <td colspan="6" class="text-center">No feedback yet.</td>
+                                <td colspan="5" class="text-center">No feedback yet.</td>
                             </tr>
                         <?php endif; ?>
                     </tbody>
@@ -345,8 +354,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['id'])) {
                 </table>
             </div>
         </div>
-    </div>
-    </div>
     </div>
 
     <script>

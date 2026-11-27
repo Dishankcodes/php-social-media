@@ -1,131 +1,163 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-if (!isset($_SESSION['user_id'])) {
-    header("Location: login.php");
-    exit;
+$user_id = require_login();
+csrf_protect_post();
+
+// ---------------------------------------------------------------- AJAX: followers / following list
+if (isset($_GET['ajax'])) {
+    $type = $_GET['ajax'];
+    if ($type === 'followers') {
+        $rows = db_all(
+            "SELECT u.id, u.first_name, u.last_name, up.profile_pic
+               FROM followers f
+               JOIN users u ON u.id = f.follower_id
+               LEFT JOIN user_profiles up ON up.user_id = u.id
+              WHERE f.following_id = ?
+                AND (u.status IS NULL OR u.status NOT IN ('blocked','suspended','banned','deleted'))
+              ORDER BY u.first_name, u.last_name
+              LIMIT 500",
+            [$user_id]
+        );
+    } elseif ($type === 'following') {
+        $rows = db_all(
+            "SELECT u.id, u.first_name, u.last_name, up.profile_pic
+               FROM followers f
+               JOIN users u ON u.id = f.following_id
+               LEFT JOIN user_profiles up ON up.user_id = u.id
+              WHERE f.follower_id = ?
+                AND (u.status IS NULL OR u.status NOT IN ('blocked','suspended','banned','deleted'))
+              ORDER BY u.first_name, u.last_name
+              LIMIT 500",
+            [$user_id]
+        );
+    } else {
+        json_response(['success' => false, 'error' => 'Unknown list'], 400);
+    }
+    $users = [];
+    foreach ($rows as $r) {
+        $users[] = [
+            'id'          => (int)$r['id'],
+            'first_name'  => (string)$r['first_name'],
+            'last_name'   => (string)($r['last_name'] ?? ''),
+            'profile_pic' => avatar_url($r['profile_pic'] ?? null),
+        ];
+    }
+    json_response(['success' => true, 'users' => $users]);
 }
-$logged_user_id = $_SESSION['user_id'];
-$logged_user_email = $_SESSION['email'];
 
-
-// Logged-in user email
-$email = mysqli_real_escape_string($conn, $_SESSION['email']);
-
-$sql = "
-    SELECT u.id, u.first_name, u.last_name, u.email, u.status,
-           up.bio, up.profile_pic
-    FROM users u
-    LEFT JOIN user_profiles up ON u.id = up.user_id
-    WHERE u.email = '$email'
-";
-
-$userData = mysqli_fetch_assoc(mysqli_query($conn, $sql));
+// ---------------------------------------------------------------- load current user (by id, not email)
+$userData = db_one(
+    "SELECT u.id, u.first_name, u.last_name, u.email, u.status,
+            up.bio, up.profile_pic, up.user_id AS profile_row
+       FROM users u
+       LEFT JOIN user_profiles up ON u.id = up.user_id
+      WHERE u.id = ?
+      LIMIT 1",
+    [$user_id]
+);
 
 if (!$userData) {
-    die("User not found.");
+    logout_all();
+    redirect('login.php');
 }
 
-$user_id    = $userData['id'];
-$first_name = $userData['first_name'];
-$last_name  = $userData['last_name'];
-$email      = $userData['email'];
-$status     = $userData['status'];
-$bio        = $userData['bio'];
-$profile_pic = $userData['profile_pic'];
-
-if ($status === 'blocked') {
-    session_destroy();
-    echo "<script>
-            alert('Your account has been blocked by the admin.');
-            window.location.href='login.php';
-          </script>";
-    exit;
-}
+$first_name  = (string)$userData['first_name'];
+$last_name   = (string)($userData['last_name'] ?? '');
+$status      = (string)$userData['status'];
+$bio         = (string)($userData['bio'] ?? '');
+$profile_pic = $userData['profile_pic'] ?? null;
+$has_profile_row = $userData['profile_row'] !== null;
 
 $suspended = ($status === 'suspended');
 
-if (isset($_POST['saveProfile'])) {
+// ---------------------------------------------------------------- save profile
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && isset($_POST['saveProfile'])) {
 
     if ($suspended) {
-        echo "<script>
-                alert('You cannot edit your profile while suspended.');
-                window.location.href='profile.php';
-              </script>";
-        exit;
+        flash('error', 'You cannot edit your profile while your account is suspended.');
+        redirect('profile.php');
     }
 
-    $fullName = mysqli_real_escape_string($conn, trim($_POST['editName']));
-    $newBio   = mysqli_real_escape_string($conn, $_POST['editBio']);
+    $fullName = post_str('editName', 100);
+    $newBio   = post_str('editBio', 500);
 
-    // Split full name
-    $nameParts = explode(' ', $fullName, 2);
-    $newFirstName = $nameParts[0];
-    $newLastName  = isset($nameParts[1]) ? $nameParts[1] : '';
-
-    // Handle profile picture
-    if (isset($_FILES['profilePic']) && $_FILES['profilePic']['error'] === 0) {
-        $ext = pathinfo($_FILES['profilePic']['name'], PATHINFO_EXTENSION);
-        if (!is_dir('uploads')) mkdir('uploads', 0755);
-
-        $filename = 'uploads/profile_' . $user_id . '.' . $ext;
-        move_uploaded_file($_FILES['profilePic']['tmp_name'], $filename);
-
-        $profile_pic = $filename;
+    if ($fullName === '') {
+        flash('error', 'Name cannot be empty.');
+        redirect('profile.php');
     }
 
-    mysqli_query($conn, "
-        UPDATE users 
-        SET first_name='$newFirstName', last_name='$newLastName'
-        WHERE id=$user_id
-    ");
+    $nameParts    = preg_split('/\s+/u', $fullName, 2);
+    $newFirstName = mb_substr($nameParts[0], 0, 50);
+    $newLastName  = isset($nameParts[1]) ? mb_substr($nameParts[1], 0, 50) : '';
 
-    $countRes = mysqli_query($conn, "SELECT COUNT(*) AS cnt FROM user_profiles WHERE user_id=$user_id");
-    $count    = mysqli_fetch_assoc($countRes)['cnt'];
-
-    if ($count > 0) {
-        mysqli_query($conn, "
-            UPDATE user_profiles
-            SET bio='$newBio', profile_pic='$profile_pic'
-            WHERE user_id=$user_id
-        ");
-    } else {
-        mysqli_query($conn, "
-            INSERT INTO user_profiles (user_id, bio, profile_pic)
-            VALUES ($user_id, '$newBio', '$profile_pic')
-        ");
+    $newPic = $profile_pic;
+    if (isset($_FILES['profilePic']) && is_array($_FILES['profilePic'])
+        && ($_FILES['profilePic']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+        $up = save_upload($_FILES['profilePic'], 'profile', false);
+        if (isset($up['error'])) {
+            flash('error', 'Profile picture: ' . $up['error']);
+            redirect('profile.php');
+        }
+        $newPic = $up['path'];
     }
 
-    header("Location: profile.php");
-    exit;
+    try {
+        db_query("UPDATE users SET first_name = ?, last_name = ? WHERE id = ?", [$newFirstName, $newLastName, $user_id]);
+
+        if ($has_profile_row) {
+            db_query("UPDATE user_profiles SET bio = ?, profile_pic = ? WHERE user_id = ?", [$newBio, $newPic, $user_id]);
+        } else {
+            db_query("INSERT INTO user_profiles (user_id, bio, profile_pic) VALUES (?, ?, ?)", [$user_id, $newBio, $newPic]);
+        }
+    } catch (Throwable $ex) {
+        // Don't leave an orphaned upload behind if the DB write failed.
+        if ($newPic !== $profile_pic) {
+            delete_upload($newPic);
+        }
+        throw $ex;
+    }
+
+    // Remove the old picture file once the new one is saved.
+    if ($newPic !== $profile_pic && $profile_pic) {
+        delete_upload($profile_pic);
+    }
+
+    $_SESSION['username'] = trim($newFirstName . ' ' . $newLastName);
+    flash('success', 'Profile updated.');
+    redirect('profile.php');
 }
 
-$followers_count = mysqli_fetch_assoc(
-    mysqli_query($conn, "SELECT COUNT(*) AS cnt FROM followers WHERE following_id=$user_id")
-)['cnt'];
+// Any other POST is not a known action.
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    if (is_ajax_request()) json_response(['success' => false, 'error' => 'Unknown action.'], 400);
+    redirect('profile.php');
+}
 
-$following_count = mysqli_fetch_assoc(
-    mysqli_query($conn, "SELECT COUNT(*) AS cnt FROM followers WHERE follower_id=$user_id")
-)['cnt'];
+$followers_count = (int)(db_one("SELECT COUNT(*) AS cnt FROM followers WHERE following_id = ?", [$user_id])['cnt'] ?? 0);
+$following_count = (int)(db_one("SELECT COUNT(*) AS cnt FROM followers WHERE follower_id = ?", [$user_id])['cnt'] ?? 0);
+
+$flash_success = flash('success');
+$flash_error   = flash('error');
 
 ?>
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Profile</title>
-
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-     <link rel="stylesheet" href="bootstrap.min.css">
+<?= csrf_meta() ?>
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
     <script src="jquery-3.7.1.min.js"></script>
     <script src="bootstrap.bundle.min.js"></script>
+<?= csrf_script() ?>
     <style>
+        .list-user { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--sidebar-border); }
+        .list-user img { width:40px; height:40px; border-radius:50%; object-fit:cover; }
+        .list-user .name { flex:1; }
+        body.dark-mode .modal-content { background:#111827; color:#f9fafb; }
         @font-face {
             font-family: "bootstrap-icons";
             src: url("./bootstrap-icons.woff2") format("woff2"),
@@ -301,11 +333,6 @@ $following_count = mysqli_fetch_assoc(
 </head>
 <body>
 
-<?php if($suspended): ?>
-<script>
-    alert('Your account is currently suspended. You can only view content.');
-</script>
-<?php endif; ?>
 
     <div class="wrapper">
 
@@ -315,7 +342,7 @@ $following_count = mysqli_fetch_assoc(
             </div>
             <nav class="menu">
 
-                <a href="login.php" style="color:red;">
+                <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;">
                     <i class="bi bi-box-arrow-right" aria-hidden="true"></i><span class="text">Logout</span> </a>
 
                 <a href="feed.php">
@@ -353,16 +380,25 @@ $following_count = mysqli_fetch_assoc(
             </div>
 
         <div class="container mt-4">
+            <?php if ($flash_success): ?>
+                <div class="alert alert-success py-2 text-center"><?= e($flash_success) ?></div>
+            <?php endif; ?>
+            <?php if ($flash_error): ?>
+                <div class="alert alert-danger py-2 text-center"><?= e($flash_error) ?></div>
+            <?php endif; ?>
+            <?php if ($suspended): ?>
+                <div class="alert alert-warning py-2 text-center">Your account is currently suspended. You can only view content.</div>
+            <?php endif; ?>
             <div class="profile-header">
-                <img src="<?= $profile_pic ?: 'https://via.placeholder.com/120' ?>" class="profile-pic" id="profileImg">
-                <h3><?= htmlspecialchars($first_name . ' ' . $last_name) ?></h3>
-                <p><?= htmlspecialchars($bio ?: "Add your bio here") ?></p>
+                <img src="<?= e(avatar_url($profile_pic)) ?>" class="profile-pic" id="profileImg" alt="Profile picture">
+                <h3><?= e(trim($first_name . ' ' . $last_name)) ?></h3>
+                <p><?= e($bio !== '' ? $bio : 'Add your bio here') ?></p>
                 <div class="d-flex justify-content-center gap-4 mt-2">
-                    <div style="cursor:pointer" onclick="showList('followers')">
-                        <b><?= $followers_count ?></b><br>Followers
+                    <div style="cursor:pointer" role="button" tabindex="0" onclick="showList('followers')">
+                        <b><?= (int)$followers_count ?></b><br>Followers
                     </div>
-                    <div style="cursor:pointer" onclick="showList('following')">
-                        <b><?= $following_count ?></b><br>Following
+                    <div style="cursor:pointer" role="button" tabindex="0" onclick="showList('following')">
+                        <b><?= (int)$following_count ?></b><br>Following
                     </div>
                 </div>
                 <button class="btn btn-light btn-sm mt-2" data-bs-toggle="modal" data-bs-target="#editProfileModal" 
@@ -376,16 +412,20 @@ $following_count = mysqli_fetch_assoc(
                 <div class="modal-dialog">
                     <div class="modal-content">
                         <form method="post" enctype="multipart/form-data">
+                            <?= csrf_field() ?>
                             <div class="modal-header">
                                 <h5 class="modal-title">Edit Profile</h5>
                                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                             </div>
                             <div class="modal-body">
-                                <input type="text" name="editName" class="form-control mb-2"
-                                       value="<?= htmlspecialchars($first_name . ' ' . $last_name) ?>"
+                                <label class="form-label" for="editName">Full name</label>
+                                <input type="text" id="editName" name="editName" class="form-control mb-2" required maxlength="100"
+                                       value="<?= e(trim($first_name . ' ' . $last_name)) ?>"
                                        <?= $suspended ? 'disabled' : '' ?>>
-                                <textarea name="editBio" class="form-control mb-2" <?= $suspended ? 'disabled' : '' ?>><?= htmlspecialchars($bio) ?></textarea>
-                                <input type="file" name="profilePic" accept="image/*" class="form-control mb-2" <?= $suspended ? 'disabled' : '' ?>>
+                                <label class="form-label" for="editBio">Bio</label>
+                                <textarea id="editBio" name="editBio" class="form-control mb-2" maxlength="500" <?= $suspended ? 'disabled' : '' ?>><?= e($bio) ?></textarea>
+                                <label class="form-label" for="profilePic">Profile picture (JPG, PNG, GIF or WEBP, max <?= (int)round(UPLOAD_MAX_BYTES / 1048576) ?> MB)</label>
+                                <input type="file" id="profilePic" name="profilePic" accept="image/jpeg,image/png,image/gif,image/webp" class="form-control mb-2" <?= $suspended ? 'disabled' : '' ?>>
                                 <button type="submit" name="saveProfile" class="btn btn-primary" <?= $suspended ? 'disabled' : '' ?>>Save</button>
                             </div>
                         </form>
@@ -421,14 +461,62 @@ function toggleSidebar() {
 // Dark mode toggle
 function toggleDarkMode() {
     document.body.classList.toggle('dark-mode');
-    localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+    try {
+        localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+    } catch (e) {}
 }
 
 // Load saved theme
 window.onload = function() {
-    if (localStorage.getItem('theme') === 'dark') {
-        document.body.classList.add('dark-mode');
-    }
+    try {
+        if (localStorage.getItem('theme') === 'dark') {
+            document.body.classList.add('dark-mode');
+        }
+    } catch (e) {}
+}
+
+// Followers / following list
+function showList(type) {
+    const modalEl = document.getElementById('listModal');
+    const title = document.getElementById('listModalTitle');
+    const body = document.getElementById('listModalBody');
+    title.textContent = type === 'followers' ? 'Followers' : 'Following';
+    body.textContent = 'Loading...';
+    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+
+    fetch('profile.php?ajax=' + encodeURIComponent(type), { headers: { 'Accept': 'application/json' } })
+        .then(res => {
+            const ct = res.headers.get('content-type') || '';
+            if (!res.ok || ct.indexOf('application/json') === -1) throw new Error('bad response');
+            return res.json();
+        })
+        .then(data => {
+            body.textContent = '';
+            if (!data.success || !data.users.length) {
+                const p = document.createElement('p');
+                p.className = 'text-muted mb-0';
+                p.textContent = type === 'followers' ? 'No followers yet.' : 'You are not following anyone yet.';
+                body.appendChild(p);
+                return;
+            }
+            data.users.forEach(u => {
+                const row = document.createElement('div');
+                row.className = 'list-user';
+                const img = document.createElement('img');
+                img.src = u.profile_pic;
+                img.alt = '';
+                const name = document.createElement('div');
+                name.className = 'name';
+                name.textContent = (u.first_name + ' ' + (u.last_name || '')).trim();
+                const msg = document.createElement('a');
+                msg.className = 'btn btn-sm btn-outline-primary';
+                msg.href = 'messages.php?user=' + encodeURIComponent(u.id);
+                msg.textContent = 'Message';
+                row.append(img, name, msg);
+                body.appendChild(row);
+            });
+        })
+        .catch(() => { body.textContent = 'Could not load the list. Please try again.'; });
 }
 </script>
 

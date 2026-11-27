@@ -1,81 +1,127 @@
 <?php
-session_start();
-include 'db_connect.php';
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['admin_login'])) {
-    $adminname = mysqli_real_escape_string($conn, $_POST['adminname']);
-    $password = $_POST['password'];
+require_once __DIR__ . '/app.php';
+require_once __DIR__ . '/inc_auth_helpers.php';
 
-    $sql = "SELECT * FROM admins WHERE adminname='$adminname'";
-    $result = mysqli_query($conn, $sql);
+const LOGIN_GENERIC_ERROR = 'Invalid email or password.';
+const LOGIN_LOCKED_ERROR  = 'Too many failed attempts. Please wait 15 minutes and try again.';
+// Dummy bcrypt hash so a missing account takes about as long as a wrong password.
+const LOGIN_DUMMY_HASH    = '$2y$10$mptxIhpcH.HgOYyJeSv.uuTctoT2tAe28TD18pYy61ilMfXdf108y';
 
-    if (!$result) {
-        die("Query failed: " . mysqli_error($conn));
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+
+// Already logged in? Go straight to the right place.
+if ($method === 'GET') {
+    if (!empty($_SESSION['adminname']) && !empty($_SESSION['role'])) {
+        redirect('admin_dashboard.php');
     }
-
-    if (mysqli_num_rows($result) == 1) {
-        $admin = mysqli_fetch_assoc($result);
-
-        if ($password === $admin['password']) {
-
-            $_SESSION['adminname'] = $admin['adminname'];
-            $_SESSION['role'] = $admin['role'];
-
-            header("Location: admin_dashboard.php"); // Redirect to admin page
-            exit;
-        } else {
-            echo "<script>alert('Invalid admin credentials'); window.location='login.php';</script>";
-        }
-    } else {
-        echo "<script>alert('Admin not found'); window.location='login.php';</script>";
+    if (current_user_id()) {
+        redirect('profile.php');
     }
 }
 
-if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
-    $email = mysqli_real_escape_string($conn, $_POST['username']);
-    $password = $_POST['password'];
+csrf_protect_post();
 
-    $sql = "SELECT * FROM users WHERE email='$email'";
-    $result = mysqli_query($conn, $sql);
+// ---------------------------------------------------------------- admin login
+if ($method === 'POST' && isset($_POST['admin_login'])) {
+    $adminname = post_str('adminname', 190);
+    $password  = is_string($_POST['password'] ?? null) ? $_POST['password'] : '';
 
-    if (!$result) {
-        die("Query failed: " . mysqli_error($conn));
+    if ($adminname === '' || $password === '') {
+        $_SESSION['error'] = 'Please enter your admin email and password.';
+        redirect('login.php?tab=admin');
+    }
+    if (auth_too_many_attempts('admin_login', $adminname, 5, 20, 900)) {
+        $_SESSION['error'] = LOGIN_LOCKED_ERROR;
+        redirect('login.php?tab=admin');
     }
 
-    if (mysqli_num_rows($result) == 1) {
-        $user = mysqli_fetch_assoc($result);
-
-        if ($password === $user['password']) {
-            $_SESSION['user_id'] = $user['id'];
-            $_SESSION['email'] = $user['email'];
-            $_SESSION['username'] = $user['username'];
-            header("Location: profile.php");
-            exit;
-        } else {
-            $_SESSION['error'] = "Incorrect password.";
-            header("Location: login.php");
-            exit;
-        }
+    $admin = db_one('SELECT id, adminname, password, role FROM admins WHERE adminname = ? LIMIT 1', [$adminname]);
+    if ($admin) {
+        $ok = verify_password_and_upgrade($password, $admin['password'], 'admins', (int)$admin['id']);
     } else {
-        $_SESSION['error'] = "User Not Found / Register The Email First.";
-        header("Location: login.php");
-        exit;
+        password_verify($password, LOGIN_DUMMY_HASH);
+        $ok = false;
     }
+
+    if ($ok) {
+        auth_clear_attempts('admin_login', $adminname);
+        unset($_SESSION['complete_email'], $_SESSION['pending_user_id'], $_SESSION['pending_since']);
+        login_admin($admin);
+        redirect('admin_dashboard.php');
+    }
+
+    auth_record_attempt('admin_login', $adminname);
+    $_SESSION['error'] = 'Invalid admin email or password.';
+    redirect('login.php?tab=admin');
 }
+
+// ---------------------------------------------------------------- user login
+if ($method === 'POST' && isset($_POST['user_login'])) {
+    $email    = post_str('username', 190);   // field is named "username" but holds the email
+    $password = is_string($_POST['password'] ?? null) ? $_POST['password'] : '';
+
+    if ($email === '' || $password === '') {
+        $_SESSION['error'] = 'Please enter your email and password.';
+        redirect('login.php');
+    }
+    if (auth_too_many_attempts('user_login', $email, 5, 30, 900)) {
+        $_SESSION['error'] = LOGIN_LOCKED_ERROR;
+        redirect('login.php');
+    }
+
+    $user = db_one(
+        'SELECT id, email, first_name, last_name, password, status, login_type FROM users WHERE email = ? LIMIT 1',
+        [$email]
+    );
+    if ($user) {
+        // An empty stored password (e.g. unfinished Google signup) never matches.
+        $ok = verify_password_and_upgrade($password, $user['password'], 'users', (int)$user['id']);
+    } else {
+        password_verify($password, LOGIN_DUMMY_HASH);
+        $ok = false;
+    }
+
+    if (!$ok) {
+        auth_record_attempt('user_login', $email);
+        $_SESSION['error'] = LOGIN_GENERIC_ERROR;
+        $_SESSION['login_email'] = $email;
+        redirect('login.php');
+    }
+
+    auth_clear_attempts('user_login', $email);
+
+    $blocked = auth_status_block_message($user['status'] ?? '');
+    if ($blocked !== null) {
+        $_SESSION['error'] = $blocked;
+        redirect('login.php');
+    }
+
+    unset($_SESSION['complete_email'], $_SESSION['pending_user_id'], $_SESSION['pending_since'], $_SESSION['login_email']);
+    unset($user['password']);
+    login_user($user);
+    redirect('profile.php');
+}
+
+$errorMsg   = auth_take_message('error');
+$successMsg = auth_take_message('success');
+$oldEmail   = is_string($_SESSION['login_email'] ?? null) ? $_SESSION['login_email'] : '';
+unset($_SESSION['login_email']);
+$activeTab  = (($_GET['tab'] ?? '') === 'admin') ? 'admin' : 'user';
 ?>
-
-
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <?= csrf_meta() ?>
     <title>Login Page</title>
 
     <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
     <script src="jquery-3.7.1.min.js"></script>
     <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
     <style>
         @font-face {
             font-family: "bootstrap-icons";
@@ -153,18 +199,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
             z-index: 3;
         }
 
-        footer {
-            position: fixed;
-            bottom: 0;
-            left: 0;
-            width: 100%;
-            background-color: #343a40;
-            color: white;
-            text-align: center;
-            padding: 10px 0;
-            font-size: 14px;
-        }
-
         .text-primary {
             --bs-text-opacity: 1;
             color: white;
@@ -225,33 +259,24 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
                 <div id="adminTab" class="tab-btn" onclick="switchTab('admin')">🛡 Admin</div>
             </div>
 
-            <!-- Error message -->
-            <?php if (isset($_SESSION['error'])): ?>
-                <div class="alert alert-danger text-center py-2">
-                    <?= htmlspecialchars($_SESSION['error']); ?>
-                </div>
-                <?php unset($_SESSION['error']); ?>
+            <?php if ($errorMsg !== null): ?>
+                <div class="alert alert-danger text-center py-2"><?= e($errorMsg) ?></div>
             <?php endif; ?>
 
-            <?php if (isset($_SESSION['success'])): ?>
-                <div class="alert alert-success text-center py-2">
-                    <?= htmlspecialchars($_SESSION['success']); ?>
-                    <?php if (isset($_SESSION['reset_link'])): ?>
-                        <br><a href="<?= $_SESSION['reset_link']; ?>">Click here to reset password</a>
-                        <?php unset($_SESSION['reset_link']); endif; ?>
-                </div>
-                <?php unset($_SESSION['success']); ?>
+            <?php if ($successMsg !== null): ?>
+                <div class="alert alert-success text-center py-2"><?= e($successMsg) ?></div>
             <?php endif; ?>
 
             <!-- User Form -->
             <form id="userForm" method="POST" action="login.php">
-
+                <?= csrf_field() ?>
                 <div class="mb-3">
-                    <input type="email" class="form-control" placeholder="user@example.com" name="username" required>
+                    <input type="email" class="form-control" placeholder="user@example.com" name="username"
+                        value="<?= e($oldEmail) ?>" autocomplete="email" maxlength="190" required>
                 </div>
                 <div class="mb-1">
                     <input type="password" class="form-control" placeholder="Enter your password" name="password"
-                        required>
+                        autocomplete="current-password" required>
                 </div>
 
                 <!-- Forgot password -->
@@ -259,27 +284,35 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
                     <a href="forget.php" id="forgotPasswordLink" style="text-decoration:none;">Forgot password?</a>
                 </div>
 
-                <button type="submit" class="btn btn-primary w-100" name="user_login">Login as User</button>
-                <p class="signup-link" style="text-align:center">
+                <button type="submit" class="btn btn-primary w-100" name="user_login" value="1">Login as User</button>
+                <?php if (google_login_enabled()): ?>
+                    <a href="google_login.php"
+                        class="btn btn-light w-100 mt-2 d-flex align-items-center justify-content-center gap-2">
+                        <i class="bi bi-google"></i> <span>Sign in with Google</span>
+                    </a>
+                <?php endif; ?>
+                <p class="signup-link mt-2" style="text-align:center">
                     Don’t have account?
                     <a href="register.php">Create one</a>
                 </p>
             </form>
 
             <!-- Admin Form -->
-            <form id="adminForm" method="POST" style="display:none;">
+            <form id="adminForm" method="POST" action="login.php" style="display:none;">
+                <?= csrf_field() ?>
                 <div class="mb-3">
-                    <input type="email" class="form-control" placeholder="admin@example.com" name="adminname" required>
+                    <input type="email" class="form-control" placeholder="admin@example.com" name="adminname"
+                        autocomplete="username" maxlength="190" required>
                 </div>
                 <div class="mb-1">
                     <input type="password" class="form-control" placeholder="Enter admin password" name="password"
-                        required>
+                        autocomplete="current-password" required>
                 </div>
-                <button type="submit" class="btn btn-primary w-100" name="admin_login">Login as Admin</button>
+                <button type="submit" class="btn btn-primary w-100 mt-2" name="admin_login" value="1">Login as Admin</button>
             </form>
 
             <div class="mt-3 text-center">
-                <button id="themeToggle" class="btn btn-sm btn-outline-primary"> ☀ Light Mode</button>
+                <button id="themeToggle" class="btn btn-sm btn-outline-primary" type="button"> ☀ Light Mode</button>
             </div>
         </div>
     </div>
@@ -288,27 +321,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
         &copy; 2025 SocialFlow.@DishankPrajapati |
         <a href="privacy.html" style="color: #0d6efd; text-decoration: none;">Privacy</a>
     </footer>
-    <!-- Forgot Password Modal -->
-    <div class="modal fade" id="forgotModal" tabindex="-1">
-        <div class="modal-dialog modal-dialog-centered">
-            <div class="modal-content">
-                <div class="modal-header">
-                    <h5 class="modal-title">Forgot Password</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                </div>
-                <form method="POST" action="forgot_password.php">
-                    <div class="modal-body">
-                        <p>Enter your registered email address. We'll send you reset instructions.</p>
-                        <input type="email" class="form-control" name="reset_email" placeholder="you@example.com"
-                            required>
-                    </div>
-                    <div class="modal-footer">
-                        <button type="submit" class="btn btn-primary">Send Reset Link</button>
-                    </div>
-                </form>
-            </div>
-        </div>
-    </div>
 
     <script>
         // Theme Toggle
@@ -335,6 +347,9 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['user_login'])) {
         sidebarToggle.addEventListener('click', () => {
             sidebar.style.left = sidebar.style.left === '0px' ? '-250px' : '0px';
         });
+
+        // Re-open the tab that was used (e.g. after a failed admin login)
+        switchTab(<?= js($activeTab) ?>);
     </script>
 </body>
 

@@ -1,24 +1,51 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-if ($_SERVER["REQUEST_METHOD"] == "POST") {
-    
-    $name = mysqli_real_escape_string($conn, $_POST['full_name']);
-    $email = mysqli_real_escape_string($conn, $_POST['email']);
-    $rating = (int)$_POST['rating'];
-    $review = mysqli_real_escape_string($conn, $_POST['review']);
+// Feedback is for logged-in users (the page renders the user sidebar).
+$uid = require_login();
+csrf_protect_post();
 
-    $sql = "INSERT INTO feedback (full_name, email, rating, review) VALUES ('$name', '$email', $rating, '$review')";
-    if(mysqli_query($conn, $sql)){
-        $success_msg = "Feedback submitted successfully!";
-    } else {
-        $error_msg = "Error: " . mysqli_error($conn);
+$me = db_one('SELECT first_name, last_name, email FROM users WHERE id = ?', [$uid]) ?? [];
+$accountName  = trim(($me['first_name'] ?? '') . ' ' . ($me['last_name'] ?? ''));
+$accountEmail = (string)($me['email'] ?? ($_SESSION['email'] ?? ''));
+
+$errors = [];
+$old = ['full_name' => $accountName, 'email' => $accountEmail, 'rating' => 0, 'review' => ''];
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $name   = post_str('full_name', 100);
+    // Logged-in users always submit under their account email, so nobody can plant
+    // feedback into another user's "previous feedback" list by typing their address.
+    $email  = $accountEmail !== '' ? $accountEmail : post_str('email', 191);
+    $rating = post_int('rating');
+    $review = post_str('review', 2000);
+    $old = ['full_name' => $name, 'email' => $email, 'rating' => $rating, 'review' => $review];
+
+    if ($name === '') $errors[] = 'Please enter your name.';
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) $errors[] = 'Please enter a valid email address.';
+    if ($rating < 1 || $rating > 5) $errors[] = 'Please choose a rating from 1 to 5 stars.';
+    if (mb_strlen($review) < 3) $errors[] = 'Please write a short review.';
+    if (!$errors && !rate_limit('feedback_submit', 5, 3600)) {
+        $errors[] = 'You have sent a lot of feedback recently. Please try again later.';
+    }
+
+    if (!$errors) {
+        try {
+            db_query('INSERT INTO feedback (user_id, full_name, email, rating, review) VALUES (?, ?, ?, ?, ?)', [$uid, $name, $email, $rating, $review]);
+            flash('feedback_success', 'Thank you! Your feedback was submitted successfully.');
+            redirect('feedback.php'); // PRG: refreshing will not resubmit
+        } catch (mysqli_sql_exception $ex) {
+            error_log('[SocialFlow] feedback insert failed: ' . $ex->getMessage());
+            $errors[] = 'Could not save your feedback. Please try again later.';
+        }
     }
 }
 
-// Fetch all feedback
-$feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DESC");
+$success_msg = flash('feedback_success');
+
+// The current user's own previous feedback (linked by account id, never by email, so a
+// re-registered address cannot see a deleted account's reviews).
+$myFeedback = db_all('SELECT full_name, rating, review, created_at FROM feedback WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 10', [$uid]);
 ?>
 
 <!DOCTYPE html>
@@ -29,13 +56,12 @@ $feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DES
 <title>Feedback / Review Page</title>
     
     
-<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-<link rel="stylesheet" href="bootstrap-icons.css">
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
- <link rel="stylesheet" href="bootstrap.min.css">
+<?= csrf_meta() ?>
+<link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
     <script src="jquery-3.7.1.min.js"></script>
     <script src="bootstrap.bundle.min.js"></script>
+    <?= csrf_script() ?>
 <style>
   @font-face {
   font-family: "bootstrap-icons";
@@ -310,7 +336,7 @@ $feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DES
         </div>
         <nav class="menu">
            
-            <a href="login.php" style="color:red;">
+            <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;">
   <i class="bi bi-box-arrow-right" aria-hidden="true"></i><span class="text">Logout</span> </a>
 
 <a href="feed.php">
@@ -330,11 +356,10 @@ $feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DES
 </a>
 
 <a href="setting.php">
-  <i class="bi bi-gear" aria-hidden="true"></i><span class="text">Settings</span>
+  <i class="bi bi-gear" aria-hidden="true"></i><span class="text">Settings</span></a>
 
-  <a href="feedback.php"  class="active">
+<a href="feedback.php" class="active">
   <i class="bi bi-chat-square-text" aria-hidden="true"></i>  <span class="text">Feedback</span></a>
-</a>
         </nav>
     </aside>
 
@@ -346,32 +371,51 @@ $feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DES
             <button class="dark-mode-btn" onclick="toggleDarkMode()">🌙</button>
         </div>
         <div class="container">
-    <h1>Feedback & Reviews</h1>
+    <h1>Feedback &amp; Reviews</h1>
+<?php if ($success_msg): ?>
+    <div class="alert alert-success"><?= e($success_msg) ?></div>
+<?php endif; ?>
+<?php if ($errors): ?>
+    <div class="alert alert-danger">
+        <?php foreach ($errors as $err): ?><div><?= e($err) ?></div><?php endforeach; ?>
+    </div>
+<?php endif; ?>
 <form id="feedbackForm" method="POST">
-    
+    <?= csrf_field() ?>
+
     <label for="name">Your Name</label>
-    <input type="text" id="name" name="full_name" placeholder="Enter your name" required>
+    <input type="text" id="name" name="full_name" placeholder="Enter your name" maxlength="100" value="<?= e($old['full_name']) ?>" required>
 
     <label for="email">Email</label>
-    <input type="email" id="email" name="email" placeholder="Enter your email" required>
+    <input type="email" id="email" name="email" placeholder="Enter your email" maxlength="191" value="<?= e($old['email']) ?>"<?= $accountEmail !== '' ? ' readonly' : '' ?> required>
 
     <label for="rating">Rating</label>
     <div class="stars">
-        <input type="radio" name="rating" id="star5" value="5"><label for="star5">&#9733;</label>
-        <input type="radio" name="rating" id="star4" value="4"><label for="star4">&#9733;</label>
-        <input type="radio" name="rating" id="star3" value="3"><label for="star3">&#9733;</label>
-        <input type="radio" name="rating" id="star2" value="2"><label for="star2">&#9733;</label>
-        <input type="radio" name="rating" id="star1" value="1"><label for="star1">&#9733;</label>
+        <input type="radio" name="rating" id="star5" value="5"<?= (int)$old['rating'] === 5 ? ' checked' : '' ?>><label for="star5">&#9733;</label>
+        <input type="radio" name="rating" id="star4" value="4"<?= (int)$old['rating'] === 4 ? ' checked' : '' ?>><label for="star4">&#9733;</label>
+        <input type="radio" name="rating" id="star3" value="3"<?= (int)$old['rating'] === 3 ? ' checked' : '' ?>><label for="star3">&#9733;</label>
+        <input type="radio" name="rating" id="star2" value="2"<?= (int)$old['rating'] === 2 ? ' checked' : '' ?>><label for="star2">&#9733;</label>
+        <input type="radio" name="rating" id="star1" value="1"<?= (int)$old['rating'] === 1 ? ' checked' : '' ?>><label for="star1">&#9733;</label>
     </div>
 
     <label for="review">Your Review</label>
-    <textarea id="review" name="review" placeholder="Write your review here..." required></textarea>
+    <textarea id="review" name="review" placeholder="Write your review here..." maxlength="2000" required><?= e($old['review']) ?></textarea>
 
     <button type="submit">Submit Feedback</button>
 </form>
 
     <div id="reviewsSection">
-        <!-- Submitted reviews will appear here -->
+        <?php if ($myFeedback): ?>
+            <h2 class="h5 mt-4">Your previous feedback</h2>
+            <?php foreach ($myFeedback as $fb): $st = max(0, min(5, (int)$fb['rating'])); ?>
+                <div class="review">
+                    <h3><?= e($fb['full_name']) ?></h3>
+                    <div class="stars-display"><?= str_repeat('★', $st) . str_repeat('☆', 5 - $st) ?></div>
+                    <p><?= nl2br(e($fb['review'])) ?></p>
+                    <small><?= e($fb['created_at']) ?></small>
+                </div>
+            <?php endforeach; ?>
+        <?php endif; ?>
     </div>
 </div>
 
@@ -405,37 +449,13 @@ $feedbacks = mysqli_query($conn, "SELECT * FROM feedback ORDER BY created_at DES
         }
     }
 
-    const form = document.getElementById('feedbackForm');
-    const reviewsSection = document.getElementById('reviewsSection');
-
-    // form.addEventListener('submit', function(e){
-    //     e.preventDefault();
-
-    //     const name = document.getElementById('name').value;
-    //     const email = document.getElementById('email').value;
-    //     const reviewText = document.getElementById('review').value;
-    //     const rating = document.querySelector('input[name="rating"]:checked')?.value;
-
-    //     if(!rating){
-    //         alert('Please select a rating');
-    //         return;
-    //     }
-
-    //     // Create review element
-    //     const reviewDiv = document.createElement('div');
-    //     reviewDiv.classList.add('review');
-    //     reviewDiv.innerHTML = `
-    //         <h3>${name}</h3>
-    //         <div class="stars-display">${'★'.repeat(rating)}${'☆'.repeat(5-rating)}</div>
-    //         <p>${reviewText}</p>
-    //         <small>${email}</small>
-    //     `;
-
-    //     reviewsSection.prepend(reviewDiv);
-
-    //     // Reset form
-    //     form.reset();
-    // });
+    // Radios are visually hidden (star widget), so validate the rating here; the server re-checks.
+    document.getElementById('feedbackForm').addEventListener('submit', function (ev) {
+        if (!document.querySelector('input[name="rating"]:checked')) {
+            ev.preventDefault();
+            alert('Please select a rating');
+        }
+    });
 </script>
 </body>
 </html>

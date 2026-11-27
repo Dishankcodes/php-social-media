@@ -1,195 +1,175 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-// Check login
-if (!isset($_SESSION['email'])) {
-  header("Location: login.php");
-  exit;
+$user_id = require_login();
+csrf_protect_post();
+
+const MSG_MAX_LEN = 2000;
+const MSG_HISTORY_LIMIT = 100;
+const MSG_INACTIVE_STATUS_SQL = "('blocked','suspended','banned','deleted')";
+
+$user = db_one("SELECT id, first_name, last_name, email, status FROM users WHERE id = ? LIMIT 1", [$user_id]);
+if (!$user) {
+    logout_all();
+    redirect('login.php');
 }
+$suspended = ($user['status'] === 'suspended');
 
-$logged_email = mysqli_real_escape_string($conn, $_SESSION['email']);
-
-
-$sql = "SELECT id, first_name, last_name, email, status FROM users WHERE email='$logged_email'";
-$res = mysqli_query($conn, $sql);
-$user = mysqli_fetch_assoc($res);
-
-if (!$user)
-  die("User not found.");
-
-$user_id = $user['id'];
-$status = $user['status'];
-
-if ($status === 'blocked') {
-  session_destroy();
-  echo "<script>alert('Your account has been blocked.'); window.location='login.php';</script>";
-  exit;
-}
-
-$suspended = ($status === 'suspended');
-
-$selected_user_id = isset($_GET['user']) ? (int) $_GET['user'] : 0;
-
-
-$users = [];
-$sql = "
-    SELECT u.id, u.email, u.first_name, up.profile_pic 
-    FROM users u 
-    LEFT JOIN user_profiles up ON u.id = up.user_id
-    WHERE u.id <> $user_id
-";
-$res = mysqli_query($conn, $sql);
-
-while ($row = mysqli_fetch_assoc($res)) {
-
-  $other_id = $row['id'];
-
-  // Fetch last message between these two
-  $sql_last = "
-        SELECT message, created_at, sender_id 
-        FROM messages 
-        WHERE (sender_id=$user_id AND receiver_id=$other_id)
-           OR (sender_id=$other_id AND receiver_id=$user_id)
-        ORDER BY created_at DESC LIMIT 1
-    ";
-
-  $last = mysqli_fetch_assoc(mysqli_query($conn, $sql_last));
-
-  $row['last_msg'] = $last['message'] ?? '';
-  $row['last_time'] = $last['created_at'] ?? '';
-
-  $sql_unread = "Select count(*) as cnt from messages where sender_id=$other_id and receiver_id=$user_id and is_read=0";
-  $unreadRes = mysqli_query($conn, $sql_unread);
-  $unreadRow = mysqli_fetch_assoc($unreadRes);
-  $row['unread_count'] = (int) ($unreadRow['cnt'] ?? 0);
-
-  $users[] = $row;
-
-  if (!$selected_user_id) {
-    $selected_user_id = $row['id']; // auto-select first user
-  }
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$suspended) {
-
-  $message = mysqli_real_escape_string($conn, trim($_POST['message']));
-
-  if ($message !== "") {
-    mysqli_query($conn, "
-            INSERT INTO messages (sender_id, receiver_id, message,is_read)
-            VALUES ($user_id, $selected_user_id, '$message',0)
-        ");
-
-    header("Location: messages.php?user=" . $selected_user_id);
-    exit;
-  }
-}
-
-
-if ($selected_user_id) {
-
-  mysqli_query($conn, "
-      UPDATE messages
-      SET is_read = 1
-      WHERE sender_id = $selected_user_id
-        AND receiver_id = $user_id
-        AND is_read = 0");
-}
-$chat_messages = [];
-
-if ($selected_user_id) {
-
-  $sql_chat = "
-        SELECT sender_id, message, created_at 
-        FROM messages 
-        WHERE (sender_id=$user_id AND receiver_id=$selected_user_id)
-           OR (sender_id=$selected_user_id AND receiver_id=$user_id)
-        ORDER BY created_at ASC
-    ";
-
-  $res_chat = mysqli_query($conn, $sql_chat);
-
-  while ($row = mysqli_fetch_assoc($res_chat)) {
-    $chat_messages[] = $row;
-  }
-}
-
+// Only an explicitly chosen ?user= is ever selected (no auto-select, no silent mark-as-read).
+$selected_user_id = get_int('user');
 $header_user = null;
 
-if ($selected_user_id) {
-
-  $sql_h = "
-        SELECT u.first_name, up.profile_pic
-        FROM users u
-        LEFT JOIN user_profiles up ON u.id = up.user_id
-        WHERE u.id=$selected_user_id
-    ";
-
-  $res_h = mysqli_query($conn, $sql_h);
-  $row_h = mysqli_fetch_assoc($res_h);
-
-  if ($row_h) {
-    $header_user = [
-      'name' => $row_h['first_name'],
-      'pic' => $row_h['profile_pic']
-    ];
-  }
+if ($selected_user_id > 0 && $selected_user_id !== $user_id) {
+    $row_h = db_one(
+        "SELECT u.id, u.first_name, u.last_name, u.status, up.profile_pic
+           FROM users u
+           LEFT JOIN user_profiles up ON u.id = up.user_id
+          WHERE u.id = ?
+          LIMIT 1",
+        [$selected_user_id]
+    );
+    if ($row_h) {
+        $header_user = [
+            'id'       => (int)$row_h['id'],
+            'name'     => trim($row_h['first_name'] . ' ' . ($row_h['last_name'] ?? '')),
+            'pic'      => $row_h['profile_pic'],
+            'can_send' => !in_array(strtolower((string)$row_h['status']), ['blocked', 'suspended', 'banned', 'deleted'], true),
+        ];
+    }
+}
+if (!$header_user) {
+    $selected_user_id = 0;
 }
 
+// ---------------------------------------------------------------- send message (POST/Redirect/GET)
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
+    $back = $selected_user_id ? 'messages.php?user=' . $selected_user_id : 'messages.php';
+    $raw  = isset($_POST['message']) && is_string($_POST['message']) ? trim($_POST['message']) : '';
+
+    if ($suspended) {
+        flash('msg_error', 'Your account is suspended. You cannot send messages.');
+    } elseif (!$header_user) {
+        flash('msg_error', 'Please choose a valid user to message.');
+    } elseif (!$header_user['can_send']) {
+        flash('msg_error', 'This user cannot receive messages right now.');
+    } elseif ($raw === '') {
+        flash('msg_error', 'Message cannot be empty.');
+    } elseif (mb_strlen($raw) > MSG_MAX_LEN) {
+        flash('msg_error', 'Message is too long (max ' . MSG_MAX_LEN . ' characters).');
+    } elseif (!rate_limit('send_message', 30, 60)) {
+        flash('msg_error', 'You are sending messages too fast. Please wait a moment.');
+    } else {
+        db_query(
+            "INSERT INTO messages (sender_id, receiver_id, message, is_read) VALUES (?, ?, ?, 0)",
+            [$user_id, $selected_user_id, $raw]
+        );
+        // Notify the receiver, but keep at most one unread "message" notification per sender.
+        $hasUnread = db_one(
+            "SELECT id FROM notifications WHERE receiver_id = ? AND sender_id = ? AND type = 'message' AND is_read = 0 LIMIT 1",
+            [$selected_user_id, $user_id]
+        );
+        if (!$hasUnread) {
+            require_once __DIR__ . '/notify.php';
+            addNotification($selected_user_id, $user_id, 'message', null, 'sent you a message');
+        }
+    }
+    redirect($back);
+}
+
+// ---------------------------------------------------------------- mark as read + load chat
+$chat_messages = [];
+if ($selected_user_id) {
+    db_query(
+        "UPDATE messages SET is_read = 1 WHERE sender_id = ? AND receiver_id = ? AND is_read = 0",
+        [$selected_user_id, $user_id]
+    );
+
+    $chat_messages = db_all(
+        "SELECT sender_id, message, created_at FROM (
+             SELECT id, sender_id, message, created_at
+               FROM messages
+              WHERE (sender_id = ? AND receiver_id = ?)
+                 OR (sender_id = ? AND receiver_id = ?)
+              ORDER BY created_at DESC, id DESC
+              LIMIT " . MSG_HISTORY_LIMIT . "
+         ) recent
+         ORDER BY created_at ASC, id ASC",
+        [$user_id, $selected_user_id, $selected_user_id, $user_id]
+    );
+}
+
+// ---------------------------------------------------------------- conversation sidebar
+// One query: people you've chatted with + people you follow, with last message and unread count.
+$users = db_all(
+    "SELECT u.id, u.first_name, up.profile_pic, t.last_time,
+            (SELECT m.message FROM messages m
+              WHERE (m.sender_id = ? AND m.receiver_id = u.id)
+                 OR (m.sender_id = u.id AND m.receiver_id = ?)
+              ORDER BY m.created_at DESC
+              LIMIT 1) AS last_msg,
+            (SELECT COUNT(*) FROM messages m
+              WHERE m.sender_id = u.id AND m.receiver_id = ? AND m.is_read = 0) AS unread_count
+       FROM (
+             SELECT c.other_id, MAX(c.last_time) AS last_time
+               FROM (
+                     SELECT IF(sender_id = ?, receiver_id, sender_id) AS other_id, MAX(created_at) AS last_time
+                       FROM messages
+                      WHERE sender_id = ? OR receiver_id = ?
+                      GROUP BY other_id
+                     UNION ALL
+                     SELECT following_id AS other_id, NULL AS last_time
+                       FROM followers
+                      WHERE follower_id = ?
+                    ) c
+              GROUP BY c.other_id
+            ) t
+       JOIN users u ON u.id = t.other_id
+       LEFT JOIN user_profiles up ON up.user_id = u.id
+      WHERE u.id <> ?
+        AND (u.status IS NULL OR u.status NOT IN " . MSG_INACTIVE_STATUS_SQL . ")
+      ORDER BY (t.last_time IS NULL), t.last_time DESC, u.first_name
+      LIMIT 200",
+    [$user_id, $user_id, $user_id, $user_id, $user_id, $user_id, $user_id, $user_id]
+);
+
+$msg_error = flash('msg_error');
 
 function formatChatDate($datetime)
 {
-  $timestamp = strtotime($datetime);
-  $today = strtotime('today');
-  $yesterday = strtotime('yesterday');
+    $timestamp = strtotime((string)$datetime);
+    if ($timestamp === false) return '';
+    $today = strtotime('today');
+    $yesterday = strtotime('yesterday');
 
-  if ($timestamp >= $today) {
-    return "Today";
-  } elseif ($timestamp >= $yesterday) {
-    return "Yesterday";
-  } else {
-
-    if (date("Y", $timestamp) == date("Y")) {
-      return date("d M", $timestamp);
-    } else {
-      return date("d M Y", $timestamp);
+    if ($timestamp >= $today) {
+        return "Today";
+    } elseif ($timestamp >= $yesterday) {
+        return "Yesterday";
+    } elseif (date("Y", $timestamp) == date("Y")) {
+        return date("d M", $timestamp);
     }
-  }
+    return date("d M Y", $timestamp);
 }
+
 function sidebarTimeFormat($datetime)
 {
-  if (!$datetime)
-    return "";
+    if (!$datetime) return "";
+    $timestamp = strtotime((string)$datetime);
+    if ($timestamp === false) return "";
 
-  $timestamp = strtotime($datetime);
-  $today = strtotime("today");
-
-  if ($timestamp >= $today) {
-    return date("H:i", $timestamp);
-  }
-
-  if ($timestamp >= strtotime("yesterday")) {
-    return "Yesterday";
-  }
-
-  if (date("Y", $timestamp) == date("Y")) {
-    return date("d M", $timestamp);
-  }
-
-  return date("d M Y", $timestamp);
+    if ($timestamp >= strtotime("today")) {
+        return date("H:i", $timestamp);
+    }
+    if ($timestamp >= strtotime("yesterday")) {
+        return "Yesterday";
+    }
+    if (date("Y", $timestamp) == date("Y")) {
+        return date("d M", $timestamp);
+    }
+    return date("d M Y", $timestamp);
 }
 
-usort($users, function ($a, $b) {
-  $timeA = strtotime($a['last_time'] ?? '1970-01-01');
-  $timeB = strtotime($b['last_time'] ?? '1970-01-01');
-  return $timeB - $timeA; // DESC
-});
-
-
 ?>
-
-
 <!DOCTYPE html>
 <html lang="en">
 
@@ -197,13 +177,33 @@ usort($users, function ($a, $b) {
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Messages</title>
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-  <link rel="stylesheet" href="bootstrap-icons.css">
+  <?= csrf_meta() ?>
   <link rel="stylesheet" href="bootstrap.min.css">
   <link rel="stylesheet" href="bootstrap-icons.css">
   <script src="jquery-3.7.1.min.js"></script>
   <script src="bootstrap.bundle.min.js"></script>
+  <?= csrf_script() ?>
   <style>
+    body.dark-mode {
+      --chat-window-bg: #0f172a;
+      --message-sent-bg: #5b21b6;
+      --message-received-bg: #374151;
+      --input-bg: #111827;
+      --input-text: #f9fafb;
+      --input-border: #374151;
+      --btn-bg: #6d28d9;
+      --btn-text: #fff;
+    }
+
+    .message { white-space: pre-wrap; }
+
+    .empty-state {
+      margin: auto;
+      text-align: center;
+      opacity: 0.7;
+      padding: 20px;
+    }
+
     @font-face {
       font-family: "bootstrap-icons";
       src: url("./bootstrap-icons.woff2") format("woff2"),
@@ -605,19 +605,13 @@ usort($users, function ($a, $b) {
 
 <body>
 
-  <?php if ($suspended): ?>
-    <script>
-      alert('Your account is suspended. You can view messages but cannot send new ones.');
-    </script>
-  <?php endif; ?>
-
   <div class="wrapper">
     <aside class="sidebar" id="sidebar">
       <div class="logo">
         <p>SocialFlow</p>
       </div>
       <nav class="menu">
-        <a href="login.php" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
+        <a href="logout.php?token=<?= e(csrf_token()) ?>" style="color:red;"><i class="bi bi-box-arrow-right" aria-hidden="true"></i><span
             class="text">Logout</span> </a>
         <a href="feed.php"><i class="bi bi-houses" aria-hidden="true"></i><span class="text">Feed</span></a>
         <a href="post.php"><i class="bi bi-plus-circle" aria-hidden="true"></i><span class="text">Posts</span></a>
@@ -642,27 +636,32 @@ usort($users, function ($a, $b) {
 
       <div class="chat-container">
         <div class="chat-bar" id="chatBar">
-          <input type="text" id="searchUser" placeholder="🔍 Search users...">
+          <input type="text" id="searchUser" placeholder="🔍 Search conversations...">
+          <?php if (!$users): ?>
+            <div class="p-3 small" style="opacity:0.8;">
+              No conversations yet. Follow people or find them on the <a href="search.php">Search</a> page to start chatting.
+            </div>
+          <?php endif; ?>
           <?php foreach ($users as $u): ?>
-            <a href="messages.php?user=<?= $u['id'] ?>"
-              class="conversation <?= ($selected_user_id == $u['id']) ? 'active' : '' ?>">
+            <a href="messages.php?user=<?= (int)$u['id'] ?>"
+              class="conversation <?= ($selected_user_id === (int)$u['id']) ? 'active' : '' ?>">
 
-              <img src="<?= $u['profile_pic'] ?: 'https://via.placeholder.com/50' ?>">
+              <img src="<?= e(avatar_url($u['profile_pic'] ?? null)) ?>" alt="">
 
               <div class="info">
                 <div class="name d-flex justify-content-between align-items-center">
-                  <span><?= htmlspecialchars($u['first_name']) ?></span>
+                  <span><?= e($u['first_name']) ?></span>
 
-                  <?php if (!empty($u['unread_count']) && $u['unread_count'] > 0): ?>
-                    <span class="unread-badge"><?= $u['unread_count'] ?></span>
+                  <?php if ((int)$u['unread_count'] > 0): ?>
+                    <span class="unread-badge"><?= (int)$u['unread_count'] ?></span>
                   <?php else: ?>
                     <span class="time" style="font-size:12px; opacity:0.7;">
-                      <?= sidebarTimeFormat($u['last_time']) ?>
+                      <?= e(sidebarTimeFormat($u['last_time'])) ?>
                     </span>
                   <?php endif; ?>
                 </div>
 
-                <div class="preview"><?= htmlspecialchars($u['last_msg']) ?></div>
+                <div class="preview"><?= e($u['last_msg'] ?? '') ?></div>
               </div>
             </a>
           <?php endforeach; ?>
@@ -672,17 +671,29 @@ usort($users, function ($a, $b) {
         <div class="chat-window">
           <div class="chat-header">
             <?php if ($header_user): ?>
-              <img src="<?= $header_user['pic'] ?: 'https://via.placeholder.com/40' ?>" alt="Profile">
+              <img src="<?= e(avatar_url($header_user['pic'])) ?>" alt="Profile">
               <div class="chat-header-info">
-                <div class="chat-name"><?= htmlspecialchars($header_user['name']) ?></div>
-                <div class="chat-status"></div>
+                <div class="chat-name"><?= e($header_user['name']) ?></div>
+                <div class="chat-status"><?= $header_user['can_send'] ? '' : 'This account is unavailable' ?></div>
               </div>
             <?php else: ?>
-              <div class="chat-name">Select a user to start chatting</div>
+              <div class="chat-name">Select a conversation to start chatting</div>
             <?php endif; ?>
           </div>
 
+          <?php if ($msg_error): ?>
+            <div class="alert alert-danger py-2 m-2 text-center"><?= e($msg_error) ?></div>
+          <?php endif; ?>
+          <?php if ($suspended): ?>
+            <div class="alert alert-warning py-2 m-2 text-center">Your account is suspended. You can view messages but cannot send new ones.</div>
+          <?php endif; ?>
+
           <div class="messages" id="messages">
+            <?php if ($header_user && !$chat_messages): ?>
+              <div class="empty-state">No messages yet. Say hi!</div>
+            <?php elseif (!$header_user): ?>
+              <div class="empty-state">Pick someone from the list on the left.</div>
+            <?php endif; ?>
             <?php
             $lastDateShown = '';
             foreach ($chat_messages as $m):
@@ -692,27 +703,28 @@ usort($users, function ($a, $b) {
                 $lastDateShown = $msgDate;
                 ?>
                 <div style="text-align:center; margin:10px 0; font-size:12px; opacity:0.7;">
-                  <?= $msgDate ?>
+                  <?= e($msgDate) ?>
                 </div>
               <?php endif; ?>
 
-              <div class="message <?= ($m['sender_id'] == $user_id) ? 'sent' : 'received' ?>">
-                <?= htmlspecialchars($m['message']) ?>
-                <div class="timestamp"><?= date("H:i", strtotime($m['created_at'])) ?></div>
-              </div>
+              <div class="message <?= ((int)$m['sender_id'] === $user_id) ? 'sent' : 'received' ?>"><?= e($m['message']) ?><div class="timestamp"><?= e(date("H:i", strtotime((string)$m['created_at']) ?: time())) ?></div></div>
 
             <?php endforeach; ?>
 
           </div>
 
-          <form method="POST" class="chat-input">
-            <input type="text" name="message" placeholder="Type a message..." autocomplete="off" required <?= $suspended ? 'disabled' : '' ?>>
-            <button type="submit" <?= $suspended ? 'disabled' : '' ?>><i class="bi bi-send"></i></button>
-          </form>
+          <?php if ($header_user): ?>
+            <?php $can_send = !$suspended && $header_user['can_send']; ?>
+            <form method="POST" action="messages.php?user=<?= (int)$selected_user_id ?>" class="chat-input">
+              <?= csrf_field() ?>
+              <input type="text" name="message" placeholder="Type a message..." autocomplete="off" required maxlength="<?= MSG_MAX_LEN ?>" <?= $can_send ? 'autofocus' : 'disabled' ?>>
+              <button type="submit" <?= $can_send ? '' : 'disabled' ?> title="Send"><i class="bi bi-send"></i></button>
+            </form>
+          <?php endif; ?>
         </div>
       </div>
-      </main>
     </div>
+  </div>
 
     <script>
       function toggleSidebar() {
@@ -721,11 +733,15 @@ usort($users, function ($a, $b) {
 
       function toggleDarkMode() {
         document.body.classList.toggle('dark-mode');
-        localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+        try {
+          localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+        } catch (e) {}
       }
 
       window.onload = () => {
-        if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode');
+        try {
+          if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode');
+        } catch (e) {}
         const messagesDiv = document.getElementById('messages');
         if (messagesDiv) messagesDiv.scrollTop = messagesDiv.scrollHeight;
       };

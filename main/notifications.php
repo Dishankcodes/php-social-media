@@ -1,35 +1,42 @@
 <?php
-session_start();
-include 'db_connect.php';
+require_once __DIR__ . '/app.php';
 
-if (!isset($_SESSION['user_id'])) {
-    header("Location: login.php");
-    exit;
-}
-$logged_user_email = $_SESSION['email'];
-$logged_user_id = $_SESSION['user_id'];
+const NOTIF_PAGE_SIZE = 50;
 
-// --- Case 1: Only want count ---
+// --- Case 1: unread count (polled by search.php) -> always JSON, 401 when logged out ---
 if (isset($_GET['count'])) {
-    $stmt = $conn->prepare("SELECT COUNT(*) AS unread FROM notifications WHERE receiver_id=? AND is_read=0");
-    $stmt->bind_param("i", $logged_user_id);
-    $stmt->execute();
-    $res = $stmt->get_result()->fetch_assoc();
-    echo json_encode(['unread' => (int) $res['unread']]);
-    exit;
+    $_GET['ajax'] = '1'; // make require_login() answer with JSON instead of a redirect
+    $logged_user_id = require_login(false); // background poll: not user activity
+    $row = db_one('SELECT COUNT(*) AS unread FROM notifications WHERE receiver_id = ? AND is_read = 0', [$logged_user_id]);
+    header('Cache-Control: no-store');
+    json_response(['success' => true, 'unread' => (int)($row['unread'] ?? 0)]);
 }
 
-// --- Case 2: Full list ---
-$query = $conn->prepare("
-    SELECT n.*, u.first_name, u.last_name 
-    FROM notifications n
-    JOIN users u ON n.sender_id = u.id
-    WHERE n.receiver_id = ?
-    ORDER BY n.created_at DESC
-");
-$query->bind_param("i", $logged_user_id);
-$query->execute();
-$res = $query->get_result();
+$logged_user_id = require_login();
+
+// --- Case 2: Full list (paginated). LEFT JOIN so notifications from deleted users still show. ---
+$page = min(10000, max(1, get_int('page', 1))); // cap: huge ?page= would overflow OFFSET into a float
+$offset = ($page - 1) * NOTIF_PAGE_SIZE;
+$notifications = db_all(
+    "SELECT n.id, n.type, n.sender_id, n.post_id, n.message, n.is_read, n.created_at, u.first_name, u.last_name
+       FROM notifications n
+       LEFT JOIN users u ON n.sender_id = u.id
+      WHERE n.receiver_id = ?
+      ORDER BY n.created_at DESC, n.id DESC
+      LIMIT ? OFFSET ?",
+    [$logged_user_id, NOTIF_PAGE_SIZE + 1, $offset]
+);
+$has_more = count($notifications) > NOTIF_PAGE_SIZE;
+$notifications = array_slice($notifications, 0, NOTIF_PAGE_SIZE);
+
+// Mark as read only what is shown on this page (not ones that arrive afterwards).
+if ($notifications) {
+    $unreadIds = array_values(array_map(fn($n) => (int)$n['id'], array_filter($notifications, fn($n) => (int)$n['is_read'] === 0)));
+    if ($unreadIds) {
+        $in = implode(',', array_fill(0, count($unreadIds), '?'));
+        db_query("UPDATE notifications SET is_read = 1 WHERE receiver_id = ? AND id IN ($in)", array_merge([$logged_user_id], $unreadIds));
+    }
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -37,13 +44,10 @@ $res = $query->get_result();
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <?= csrf_meta() ?>
     <title>Notifications</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.5/font/bootstrap-icons.css" rel="stylesheet">
-     <link rel="stylesheet" href="bootstrap.min.css">
+    <link rel="stylesheet" href="bootstrap.min.css">
     <link rel="stylesheet" href="bootstrap-icons.css">
-    <script src="jquery-3.7.1.min.js"></script>
-    <script src="bootstrap.bundle.min.js"></script>
     <style>
         :root {
             --bg-color: #f9fafb;
@@ -145,38 +149,52 @@ $res = $query->get_result();
 </head>
 
 <body>
+    <script>try { if (localStorage.getItem('theme') === 'dark') document.body.classList.add('dark-mode'); } catch (e) {}</script>
     <div class="topbar">
-        <button class="btn-back" onclick="goBack()">
+        <button class="btn-back" onclick="goBack()" aria-label="Back">
             <i class="bi bi-arrow-left-circle"></i>
         </button>
         <h2 class="m-0">Notifications</h2>
-        <button class="dark-mode-btn" onclick="toggleDarkMode()">🌙</button>
+        <button class="dark-mode-btn" onclick="toggleDarkMode()" aria-label="Toggle dark mode">🌙</button>
     </div>
 
     <div id="notif-list">
-        <?php
-        if ($res->num_rows == 0) {
-            echo "<p class='no-notifs'>No notifications yet 💤</p>";
-        } else {
-            while ($n = $res->fetch_assoc()) {
-                $sender = htmlspecialchars($n['first_name'] . " " . $n['last_name']);
-                $msg = htmlspecialchars($n['message']);
-                $created = date('M j, Y g:i A', strtotime($n['created_at']));
-                $unreadClass = ($n['is_read'] == 0) ? 'unread' : '';
-                echo "
-            <div class='notif-card {$unreadClass}'>
-                <b>{$sender}</b> {$msg}
-              <div class='timestamp mt-1'><i class='bi bi-clock'></i> {$created}</div>
-</div>";
-            }
-
-            // Mark all as read
-            $mark = $conn->prepare("UPDATE notifications SET is_read=1 WHERE receiver_id=?");
-            $mark->bind_param("i", $logged_user_id);
-            $mark->execute();
-        }
-        ?>
+        <?php if (!$notifications): ?>
+            <p class="no-notifs"><?= $page > 1 ? 'No more notifications.' : 'No notifications yet 💤' ?></p>
+        <?php else: ?>
+            <?php foreach ($notifications as $n):
+                $sender = trim(($n['first_name'] ?? '') . ' ' . ($n['last_name'] ?? ''));
+                if ($sender === '') $sender = 'Deleted user';
+                $created = $n['created_at'] ? date('M j, Y g:i A', strtotime($n['created_at'])) : '';
+                $link = ((int)$n['post_id'] > 0 && in_array($n['type'], ['like', 'comment'], true))
+                    ? 'post.php?post=' . (int)$n['post_id'] : null;
+                $linkText = 'View post';
+                if ($n['type'] === 'message' && (int)$n['sender_id'] > 0 && $n['first_name'] !== null) {
+                    $link = 'messages.php?user=' . (int)$n['sender_id'];
+                    $linkText = 'Open chat';
+                }
+                ?>
+                <div class="notif-card <?= (int)$n['is_read'] === 0 ? 'unread' : '' ?>">
+                    <b><?= e($sender) ?></b> <?= e($n['message']) ?>
+                    <?php if ($link): ?>
+                        <a href="<?= e($link) ?>" class="ms-1 small"><?= e($linkText) ?></a>
+                    <?php endif; ?>
+                    <div class="timestamp mt-1"><i class="bi bi-clock"></i> <?= e($created) ?></div>
+                </div>
+            <?php endforeach; ?>
+        <?php endif; ?>
     </div>
+
+    <?php if ($page > 1 || $has_more): ?>
+        <nav class="d-flex justify-content-center gap-2 my-3" aria-label="Notification pages">
+            <?php if ($page > 1): ?>
+                <a class="btn btn-outline-secondary btn-sm" href="notifications.php?page=<?= $page - 1 ?>">&larr; Newer</a>
+            <?php endif; ?>
+            <?php if ($has_more): ?>
+                <a class="btn btn-outline-primary btn-sm" href="notifications.php?page=<?= $page + 1 ?>">Older &rarr;</a>
+            <?php endif; ?>
+        </nav>
+    <?php endif; ?>
 
     <script>
         // Back button logic
@@ -191,15 +209,9 @@ $res = $query->get_result();
         // Dark mode toggle + sync
         function toggleDarkMode() {
             document.body.classList.toggle('dark-mode');
-            localStorage.setItem('theme',
-                document.body.classList.contains('dark-mode') ? 'dark' : 'light');
-        }
-
-        // Apply saved theme
-        window.onload = function () {
-            if (localStorage.getItem('theme') === 'dark') {
-                document.body.classList.add('dark-mode');
-            }
+            try {
+                localStorage.setItem('theme', document.body.classList.contains('dark-mode') ? 'dark' : 'light');
+            } catch (e) {}
         }
     </script>
 </body>
