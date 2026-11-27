@@ -1,7 +1,7 @@
 <?php
 /**
  * inc_auth_helpers.php — helpers shared by the auth pages
- * (login.php, register.php, forget.php, complete_profile.php, google_*.php).
+ * (auth/login.php, auth/register.php, auth/forgot-password.php, auth/complete-profile.php, auth/google-*.php).
  *
  * Brute-force throttling is stored in the `login_attempts` table so it survives
  * cookie clearing. If that table does not exist yet, it falls back to the
@@ -101,8 +101,8 @@ if (!function_exists('auth_status_block_message')) {
     function auth_status_block_message($status): ?string
     {
         $s = strtolower(trim((string)$status));
-        if ($s === 'suspended') return 'Your account is suspended. Please contact support.';
-        if (in_array($s, ['blocked', 'banned', 'deleted'], true)) return 'Your account has been blocked. Please contact support.';
+        if ($s === 'suspended') return 'Your account is suspended, so you cannot log in right now. Use the contact page to ask the site team about it.';
+        if (in_array($s, ['blocked', 'banned', 'deleted'], true)) return 'Your account has been blocked, so you cannot log in. Use the contact page to ask the site team about it.';
         return null;
     }
 }

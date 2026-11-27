@@ -115,7 +115,7 @@ public_header(
                 <li>Delete your account and its content yourself from Settings.</li>
                 <li>Switch between a light and a dark theme.</li>
             </ul>
-            <p>Step-by-step instructions for all of these are in the <a href="help.php">Help centre</a>.</p>
+            <p>Step-by-step instructions for all of these are in the <a href="<?= e(route('help')) ?>">help centre</a>.</p>
 
             <h2 id="tech">How it is built</h2>
             <p>
@@ -154,12 +154,12 @@ public_header(
                     suggest a change on GitHub.
                 </p>
                 <p>
-                    <a class="btn pub-btn pub-btn-ghost" href="<?= e(SITE_REPO_URL) ?>" rel="noopener" target="_blank">
-                        <i class="bi bi-github" aria-hidden="true"></i> View the source code on GitHub
+                    <a class="sf-btn sf-btn--secondary" href="<?= e(SITE_REPO_URL) ?>" rel="noopener" target="_blank">
+                        <i class="bi bi-github" aria-hidden="true"></i>View the source code on GitHub
                     </a>
                 </p>
             <?php endif; ?>
-            <p>Questions or problems? Use the <a href="contact.php">contact page</a>.</p>
+            <p>Questions or problems? Use the <a href="<?= e(route('contact')) ?>">contact page</a>.</p>
 
             <h2 id="limitations">Known limitations</h2>
             <p>This is a small project, and some things are missing or simpler than on large platforms:</p>
@@ -184,7 +184,7 @@ public_header(
             <p>
                 Suggestions are welcome<?php if (SITE_REPO_URL !== ''): ?> as
                 <a href="<?= e(SITE_REPO_URL) ?>" rel="noopener" target="_blank">issues on GitHub</a> or<?php endif; ?>
-                through the <a href="contact.php">contact page</a>.
+                through the <a href="<?= e(route('contact')) ?>">contact page</a>.
             </p>
         </article>
     </div>
@@ -195,11 +195,11 @@ public_header(
         <div class="pub-cta">
             <div>
                 <h2 id="about-cta">Want to try it?</h2>
-                <p>Create a free account, or read the Privacy Policy first to see how your data is handled.</p>
+                <p>Create a free account, or read the privacy policy first to see how your data is handled.</p>
             </div>
-            <div class="d-flex flex-wrap gap-2">
-                <a class="btn pub-btn pub-btn-primary pub-btn-lg" href="register.php">Create a free account</a>
-                <a class="btn pub-btn pub-btn-ghost pub-btn-lg" href="privacy.php">Read the Privacy Policy</a>
+            <div class="sf-btnrow">
+                <a class="sf-btn sf-btn--primary sf-btn--lg" href="<?= e(route('register')) ?>">Create a free account</a>
+                <a class="sf-btn sf-btn--secondary sf-btn--lg" href="<?= e(route('privacy')) ?>">Read the privacy policy</a>
             </div>
         </div>
     </div>

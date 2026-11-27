@@ -1,5 +1,5 @@
 <?php
-// terms.php — Terms of Use, in plain language, for a free non-commercial student project.
+// terms.php — terms of use, in plain language, for a free non-commercial student project.
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/public_layout.php';
 
@@ -7,7 +7,7 @@ $siteName = SITE_NAME !== '' ? SITE_NAME : 'SocialFlow';
 $owner = SITE_OWNER !== '' ? SITE_OWNER : 'the developer who runs it';
 
 public_header(
-    'Terms of Use',
+    'Terms of use',
     'terms',
     'The rules for using SocialFlow, a free open-source social network run as a student portfolio project, written in plain language.'
 );
@@ -29,7 +29,7 @@ $sections = [
 
 <section class="pub-page-head">
     <div class="container pub-container">
-        <h1>Terms of Use</h1>
+        <h1>Terms of use</h1>
         <p class="pub-lead">
             <?= e($siteName) ?> is a free, non-commercial social network built as an open-source student
             portfolio project. These terms explain, in plain language, what you can expect from the site
@@ -59,7 +59,7 @@ $sections = [
                 <a href="<?= e(SITE_REPO_URL) ?>" rel="noopener" target="_blank">GitHub</a><?php endif; ?>.
             </p>
             <p>
-                These terms work together with the <a href="privacy.php">Privacy Policy</a>, which explains
+                These terms work together with the <a href="<?= e(route('privacy')) ?>">privacy policy</a>, which explains
                 what information is stored and why.
             </p>
             <div class="pub-callout">
@@ -96,7 +96,7 @@ $sections = [
             </ul>
             <p>
                 If you find a security problem, please report it privately through the
-                <a href="contact.php">contact page</a> instead of testing it on other people's accounts.
+                <a href="<?= e(route('contact')) ?>">contact page</a> instead of testing it on other people's accounts.
             </p>
 
             <h2 id="your-content">Your content</h2>
@@ -124,7 +124,7 @@ $sections = [
                 <li>act without notice where there is a risk of harm, spam or illegal content.</li>
             </ul>
             <p>
-                If you think a decision about your account was a mistake, <a href="contact.php">get in touch</a> and
+                If you think a decision about your account was a mistake, <a href="<?= e(route('contact')) ?>">get in touch</a> and
                 explain what happened. Every message is read, although a reply can take a few days.
             </p>
 
@@ -152,7 +152,7 @@ $sections = [
             <h2 id="leaving">Leaving SocialFlow</h2>
             <p>
                 You can stop using the site whenever you like. To delete your account, log in, open Settings and
-                choose Delete account. The <a href="privacy.php">Privacy Policy</a> explains what is removed.
+                choose Delete account. The <a href="<?= e(route('privacy')) ?>">privacy policy</a> explains what is removed.
             </p>
 
             <h2 id="changes">Changes to these terms</h2>
@@ -164,7 +164,7 @@ $sections = [
 
             <h2 id="contact">Contact</h2>
             <p>
-                Questions about these terms? Use the <a href="contact.php">contact page</a><?php if (SITE_REPO_URL !== ''): ?>,
+                Questions about these terms? Use the <a href="<?= e(route('contact')) ?>">contact page</a><?php if (SITE_REPO_URL !== ''): ?>,
                 or open an issue on <a href="<?= e(rtrim(SITE_REPO_URL, '/') . '/issues') ?>" rel="noopener" target="_blank">GitHub</a><?php endif; ?><?php if (CONTACT_EMAIL !== ''): ?>,
                 or email <a href="mailto:<?= e(CONTACT_EMAIL) ?>"><?= e(CONTACT_EMAIL) ?></a><?php endif; ?>.
             </p>

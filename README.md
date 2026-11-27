@@ -47,32 +47,48 @@ Users can post text, images and videos, like and comment, follow each other, cha
 php-social-media/
 ├── htdocs/                  ← everything the web server serves (upload THIS folder's contents)
 │   ├── index.php            landing page
-│   ├── login.php  register.php  forget.php  logout.php
-│   ├── google_login.php  google_callback.php  complete_profile.php
-│   ├── feed.php  post.php  profile.php  search.php
-│   ├── messages.php  notifications.php  setting.php  feedback.php
-│   ├── admin_dashboard.php  admin_user.php  admin_post.php
-│   ├── admin_profiles.php  admin_setting.php  control.php  review.php
-│   ├── setup_admin.php      ONE-TIME page to create the first admin (delete after use)
 │   ├── about.php  help.php  contact.php  privacy.php  terms.php   public pages
 │   ├── sitemap.php  robots.txt  .well-known/security.txt
-│   ├── .htaccess            HTTPS redirect, security headers, caching
+│   ├── styleguide.php       living component catalogue (works only when APP_ENV is 'development')
+│   ├── .htaccess            HTTPS redirect, 301s from the old page names, security headers, caching
+│   ├── auth/                signing in and out
+│   │   ├── login.php  register.php  forgot-password.php  logout.php
+│   │   └── google-login.php  google-callback.php  complete-profile.php
+│   ├── user/                pages for signed-in members
+│   │   ├── feed.php  post.php  profile.php  search.php
+│   │   └── messages.php  notifications.php  settings.php  feedback.php
+│   ├── admin/               admin panel
+│   │   ├── index.php (dashboard)  users.php  posts.php  team.php
+│   │   ├── feedback.php  settings.php  profile.php
+│   │   └── setup.php        ONE-TIME page to create the first admin (delete after use)
 │   ├── assets/
-│   │   ├── css/             bootstrap, bootstrap-icons, site styles
-│   │   ├── js/              jquery, bootstrap bundle, site script
-│   │   ├── fonts/           bootstrap-icons font files
-│   │   └── img/             default avatar
+│   │   ├── css/             sf.css (the design system), bootstrap, bootstrap-icons
+│   │   ├── js/              sf.js (toasts, confirm dialogs, menus), feed.js, social.js, help.js, jquery, bootstrap
+│   │   ├── fonts/           Bricolage Grotesque, Atkinson Hyperlegible, bootstrap-icons (licences: OFL-*.txt)
+│   │   └── img/             logo, favicon, default avatar
 │   ├── includes/            PHP-only code, blocked from browsers (.htaccess)
 │   │   ├── app.php          core: config, session, DB, CSRF, auth, uploads, helpers
+│   │   ├── routes.php       one map of every page: use route('feed'), asset(), media_url()
+│   │   ├── layout_app.php  layout_admin.php  layout_auth.php  public_layout.php  layout_common.php
 │   │   ├── config.sample.php → copy to config.php and fill in (git-ignored)
-│   │   ├── auth_helpers.php  feed_lib.php  notify.php  mail_helper.php
+│   │   ├── auth_helpers.php  feed_lib.php  social_lib.php  notify.php  mail_helper.php
 │   │   └── phpmailer/       PHPMailer library
 │   └── uploads/             user photos/videos (scripts can't run here)
 ├── database/
 │   └── schema.sql           all tables, import once
+├── docs/
+│   └── DESIGN.md            the design system: colours, type, components and writing rules
 ├── .github/workflows/       automatic PHP syntax check on every push
 └── README.md
 ```
+
+Pages never hard-code each other's paths. Every link, form action and redirect goes through `route('name')` from `includes/routes.php`, so moving a page means changing one line there.
+
+### Design system and fonts
+
+The look of every page comes from one stylesheet, `htdocs/assets/css/sf.css`, described in `docs/DESIGN.md` (colour tokens with a dark theme, type scale, components, and the writing rules for buttons, errors and empty states). With `APP_ENV` set to `'development'`, open `styleguide.php` to see every component and a link to each page.
+
+The fonts are self-hosted in `htdocs/assets/fonts/`, so no CDN is needed: **Bricolage Grotesque** (headings) and **Atkinson Hyperlegible** (body text). Both are released under the SIL Open Font License 1.1; the licence texts are `OFL-bricolage.txt` and `OFL-atkinson.txt` in the same folder and must stay next to the font files.
 
 ---
 
@@ -115,7 +131,7 @@ php-social-media/
    4. If sending fails, try `SMTP_PORT` `465` instead of `587`.
 4. **Google login (optional):** leave `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` empty and the Google button simply won't appear. To enable it:
    1. In Google Cloud Console, go to **APIs & Services → Credentials → Create OAuth client ID (Web application)**.
-   2. Add the authorized redirect URI `https://YOUR-SITE/google_callback.php`.
+   2. Add the authorized redirect URI `https://YOUR-SITE/auth/google-callback.php` (it must match exactly, including `https://` and the `auth/` folder).
    3. Paste the client ID and secret into the config.
 
 ### 5. Upload the files
@@ -131,9 +147,9 @@ Use either the **Online File Manager** (Control Panel → File Manager) or **FTP
 - `.htaccess` already redirects every visit to `https://`.
 
 ### 7. Create your admin account
-1. Visit `https://YOUR-SITE/setup_admin.php`, enter your admin email and a strong password, and submit.
-2. **Delete `setup_admin.php`** from the server in the File Manager. It stops working once an admin exists, but don't leave it there.
-3. Log in at `https://YOUR-SITE/login.php` using the **Admin** tab.
+1. Visit `https://YOUR-SITE/admin/setup.php`, enter your admin email and a strong password, and submit.
+2. **Delete `admin/setup.php`** from the server in the File Manager. It stops working once an admin exists, but don't leave it there.
+3. Log in at `https://YOUR-SITE/auth/login.php?tab=admin` (the **Admin** tab of the login page).
 
 ### 8. Test it
 Register a normal user, upload a profile photo, make a post with an image, follow someone and send a message. Then check the admin dashboard.
@@ -159,7 +175,44 @@ When you change the code later:
 
 1. Upload the changed files to the server's `htdocs/`, replacing the old ones. You can also upload everything except `includes/config.php`, because **never overwrite the live config**. If you upload a zip, make sure it doesn't contain `includes/config.php` before you extract it.
 2. If `database/schema.sql` gained a new table, run only that table's `CREATE TABLE ...;` block in phpMyAdmin → **SQL**. Don't re-import the whole file on a live site, because it drops existing tables and deletes your data.
-3. Don't upload `setup_admin.php` again once an admin exists.
+3. Don't upload `admin/setup.php` again once an admin exists.
+
+### After the move to auth/, user/ and admin/ folders
+
+The pages used to sit directly in `htdocs/`. They now live in `htdocs/auth/`, `htdocs/user/` and `htdocs/admin/`. When you upload this version:
+
+1. Upload the new `auth/`, `user/` and `admin/` folders, plus the updated `.htaccess`, `assets/`, `includes/` (without `config.php`) and the public pages.
+2. Then **delete these old files from the server's `htdocs/`** (the root folder only, not the new folders). They are outdated copies, and while they exist the redirects below can't take over:
+
+   ```
+   login.php
+   register.php
+   forget.php
+   complete_profile.php
+   logout.php
+   google_login.php
+   google_callback.php
+   feed.php
+   post.php
+   profile.php
+   search.php
+   messages.php
+   notifications.php
+   setting.php
+   feedback.php
+   admin_dashboard.php
+   admin_user.php
+   admin_post.php
+   admin_setting.php
+   admin_profiles.php
+   control.php
+   review.php
+   setup_admin.php
+   ```
+
+   Also delete `includes/auth_chrome.php`, `assets/css/auth.css`, `assets/css/public.css` and `assets/js/public.js`, which are no longer used.
+3. You don't need to fix old links or bookmarks. Once an old file is gone, `.htaccess` answers its address with a permanent (301) redirect to the new page and keeps the query string, so `profile.php?id=7` opens `user/profile.php?id=7`.
+4. If you use Google login, change the redirect URI in Google Cloud Console to `https://YOUR-SITE/auth/google-callback.php`.
 
 ## If Chrome shows "Dangerous site"
 
@@ -194,7 +247,7 @@ If free domains keep getting flagged, connect a cheap custom domain (InfinityFre
    define('DB_PASS',  '');
    define('DB_NAME',  'socialflow');
    ```
-5. Open http://localhost/php-social-media/htdocs/setup_admin.php to create the admin, then open http://localhost/php-social-media/htdocs/.
+5. Open http://localhost/php-social-media/htdocs/admin/setup.php to create the admin, then open http://localhost/php-social-media/htdocs/.
 
 ---
 
@@ -251,6 +304,6 @@ Then copy the `CREATE TABLE login_attempts` block from `database/schema.sql` and
 |---|---|
 | Backend | PHP 8.1+ (mysqli, prepared statements) |
 | Database | MySQL / MariaDB (InnoDB, utf8mb4) |
-| Frontend | Bootstrap 5, Bootstrap Icons, jQuery, Fetch API |
+| Frontend | sf.css design system (docs/DESIGN.md) on Bootstrap 5, Bootstrap Icons, self-hosted fonts, vanilla JS (Fetch API), jQuery |
 | Email | PHPMailer over SMTP (Gmail) |
 | Hosting | Any Apache + PHP host; tested for InfinityFree |

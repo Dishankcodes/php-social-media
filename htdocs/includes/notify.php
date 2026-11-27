@@ -34,7 +34,7 @@ if (!function_exists('addNotification')) {
         if (!$conn) return false;
 
         try {
-            // Respect the receiver's "notifications" setting (setting.php). No row = enabled.
+            // Respect the receiver's "notifications" setting (user/settings.php). No row = enabled.
             try {
                 $st = $conn->prepare('SELECT notifications_enabled FROM settings WHERE user_id = ? LIMIT 1');
                 $st->bind_param('i', $receiver_id);

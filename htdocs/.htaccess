@@ -26,6 +26,55 @@ AddDefaultCharset UTF-8
     RewriteCond %{REQUEST_URI} ^(.*/)(about|help|contact|privacy)\.html$
     RewriteRule ^(about|help|contact|privacy)\.html$ %1%2.php [R=301,L]
 
+    # Pages moved into auth/, user/ and admin/ folders. Old URLs get a permanent redirect,
+    # query string kept (e.g. profile.php?id=7 -> user/profile.php?id=7).
+    # Each rule only fires when the old file is gone, so nothing breaks while pages are being moved.
+    # %1 = everything before the file name in REQUEST_URI, so sub-folder installs work too.
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)(login|register|logout)\.php$
+    RewriteRule ^(login|register|logout)\.php$ %1auth/%2.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)forget\.php$
+    RewriteRule ^forget\.php$ %1auth/forgot-password.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)google_(login|callback)\.php$
+    RewriteRule ^google_(login|callback)\.php$ %1auth/google-%2.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)complete_profile\.php$
+    RewriteRule ^complete_profile\.php$ %1auth/complete-profile.php [R=301,L]
+
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)(feed|post|profile|search|messages|notifications|feedback)\.php$
+    RewriteRule ^(feed|post|profile|search|messages|notifications|feedback)\.php$ %1user/%2.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)setting\.php$
+    RewriteRule ^setting\.php$ %1user/settings.php [R=301,L]
+
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)admin_dashboard\.php$
+    RewriteRule ^admin_dashboard\.php$ %1admin/index.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)admin_user\.php$
+    RewriteRule ^admin_user\.php$ %1admin/users.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)admin_post\.php$
+    RewriteRule ^admin_post\.php$ %1admin/posts.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)control\.php$
+    RewriteRule ^control\.php$ %1admin/team.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)review\.php$
+    RewriteRule ^review\.php$ %1admin/feedback.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)admin_setting\.php$
+    RewriteRule ^admin_setting\.php$ %1admin/settings.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)admin_profiles\.php$
+    RewriteRule ^admin_profiles\.php$ %1admin/profile.php [R=301,L]
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_URI} ^(.*/)setup_admin\.php$
+    RewriteRule ^setup_admin\.php$ %1admin/setup.php [R=301,L]
+
     # Browsers ask for /favicon.ico automatically; serve the SVG logo instead of a 404.
     RewriteRule ^favicon\.ico$ assets/img/favicon.svg [L,T=image/svg+xml]
 

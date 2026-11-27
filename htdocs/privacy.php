@@ -1,10 +1,10 @@
 <?php
-// privacy.php — public Privacy Policy. Written to match what the code actually does.
+// privacy.php — public privacy policy. Written to match what the code actually does.
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/public_layout.php';
 
 public_header(
-    'Privacy Policy',
+    'Privacy policy',
     'privacy',
     'What SocialFlow stores about you, why, who can see it, and how to delete it. Written in plain English.'
 );
@@ -30,13 +30,13 @@ $toc = [
 
 <section class="pub-page-head">
     <div class="container pub-container">
-        <h1>Privacy Policy</h1>
+        <h1>Privacy policy</h1>
         <p class="pub-lead">
             <?= e($siteName) ?> is a small, open-source student project. It stores only what it needs to run
             a social network: your account details, what you post and the messages you send. It shows no ads,
             uses no analytics or tracking, and sells nothing to anyone.
         </p>
-        <p class="pub-meta">Effective date: 27 November 2026 &middot; Last updated: 27 November 2026</p>
+        <p class="pub-meta">Effective date: 27 November 2026<br>Last updated: 27 November 2026</p>
     </div>
 </section>
 
@@ -156,7 +156,7 @@ $toc = [
                         </tr>
                         <tr>
                             <td>Contact messages: your name, email, subject, message and IP address</td>
-                            <td>Only if you use the <a href="contact.php">contact form</a></td>
+                            <td>Only if you use the <a href="<?= e(route('contact')) ?>">contact form</a></td>
                             <td>To reply to you and to spot spam or abuse of the form.</td>
                         </tr>
                     </tbody>
@@ -271,12 +271,6 @@ $toc = [
                     <strong>Google sign-in (optional).</strong> Used only if you choose it. See
                     <a href="#google">Signing in with Google</a>.
                 </li>
-                <li>
-                    <strong>Spotify player on the Settings page.</strong> The logged-in Settings page includes an embedded
-                    Spotify playlist player. Loading that page connects your browser to Spotify, which receives your IP
-                    address and may set its own cookies under Spotify's privacy policy. No <?= e($siteName) ?> account
-                    data is sent to Spotify.
-                </li>
             </ul>
             <p>
                 We will only disclose personal data to anyone else if the law requires it.
@@ -285,7 +279,7 @@ $toc = [
             <h2 id="retention">Keeping and deleting data</h2>
             <p>
                 We keep your account data for as long as your account exists. You can delete your account at any time
-                from <strong>Settings &rarr; Delete Account</strong> (you confirm with your password, or by typing
+                from <strong>Settings, then Delete account</strong> (you confirm with your password, or by typing
                 DELETE if your account has no password yet). Deleting your account permanently removes:
             </p>
             <ul>
@@ -318,7 +312,7 @@ $toc = [
             <h2 id="children">Children</h2>
             <p>
                 <?= e($siteName) ?> is not meant for children under 13, and you must be at least 13 to create an account.
-                If you believe a child under 13 has signed up, please <a href="contact.php">contact us</a> and we will
+                If you believe a child under 13 has signed up, please <a href="<?= e(route('contact')) ?>">contact us</a> and we will
                 delete the account.
             </p>
 
@@ -334,7 +328,7 @@ $toc = [
             <p>
                 No website is perfectly secure, and this is a student project on free hosting. Please use a password you
                 don't use anywhere else, and don't share anything you would not want to become public. If you find a
-                security problem, please <a href="contact.php">tell us</a> privately so it can be fixed.
+                security problem, please <a href="<?= e(route('contact')) ?>">tell us</a> privately so it can be fixed.
             </p>
 
             <h2 id="rights">Your rights</h2>
@@ -342,11 +336,11 @@ $toc = [
             <ul>
                 <li><strong>access</strong> the personal data we hold about you, or get a copy of it;</li>
                 <li><strong>correct</strong> it. You can change your name, bio, photo, email, phone number and password yourself in your profile and Settings;</li>
-                <li><strong>delete</strong> it. Use Settings &rarr; Delete Account, or ask us to do it for you;</li>
+                <li><strong>delete</strong> it. Use Settings, then Delete account, or ask us to do it for you;</li>
                 <li><strong>object</strong> to how it is used, or ask us to restrict that use.</li>
             </ul>
             <p>
-                To make a request, use the <a href="contact.php">contact page</a><?php if (CONTACT_EMAIL !== ''): ?> or
+                To make a request, use the <a href="<?= e(route('contact')) ?>">contact page</a><?php if (CONTACT_EMAIL !== ''): ?> or
                 email <a href="mailto:<?= e(CONTACT_EMAIL) ?>"><?= e(CONTACT_EMAIL) ?></a><?php endif; ?>.
                 We may ask you to confirm the request from the email address on your account, so we know it is really
                 you. We aim to reply within 30 days. You also have the right to complain to the data protection
@@ -363,8 +357,8 @@ $toc = [
                 <?php endif; ?>
             </p>
             <p class="pub-muted">
-                Questions about this policy? See <a href="help.php">Help &amp; FAQ</a>, read our
-                <a href="terms.php">Terms of Use</a>, or <a href="contact.php">contact us</a>.
+                Questions about this policy? See <a href="<?= e(route('help')) ?>">Help &amp; FAQ</a>, read our
+                <a href="<?= e(route('terms')) ?>">terms of use</a>, or <a href="<?= e(route('contact')) ?>">contact us</a>.
             </p>
         </article>
     </div>

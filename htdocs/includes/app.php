@@ -265,8 +265,12 @@ function json_response($data, int $status = 200): void
 /** Redirect to a LOCAL page only (prevents open redirects). */
 function redirect(string $to): void
 {
-    if (preg_match('~^(?:[a-z][a-z0-9+.-]*:)?//~i', $to) || str_contains($to, "\n") || str_contains($to, "\r")) {
-        $to = 'login.php';
+    // Allowed: relative paths ('feed.php', '../user/feed.php') and absolute URLs on this site (route()).
+    $base = rtrim(BASE_URL, '/') . '/';
+    $ownAbsolute = strncasecmp($to, $base, strlen($base)) === 0;
+    if (str_contains($to, "\n") || str_contains($to, "\r") || str_contains($to, "\0") || str_contains($to, '\\')
+        || (!$ownAbsolute && preg_match('~^(?:[a-z][a-z0-9+.-]*:|//)~i', $to))) {
+        $to = route('login');
     }
     header('Location: ' . $to);
     exit;
@@ -368,7 +372,7 @@ function logout_all(): void
     session_destroy();
 }
 
-/** Log out, then start a fresh session carrying a message for login.php and send the user there. */
+/** Log out, then start a fresh session carrying a message for the login page and send the user there. */
 function logout_with_message(string $message, int $ajaxStatus = 401): void
 {
     logout_all();
@@ -377,7 +381,7 @@ function logout_with_message(string $message, int $ajaxStatus = 401): void
     session_id(session_create_id()); // never reuse the old id
     session_start();
     $_SESSION['error'] = $message;
-    redirect('login.php');
+    redirect(route('login'));
 }
 
 /**
@@ -393,7 +397,7 @@ function require_login(bool $touch = true): int
     if (!$uid) {
         if (is_ajax_request())
             json_response(['success' => false, 'error' => 'Not logged in'], 401);
-        redirect('login.php');
+        redirect(route('login'));
     }
     $u = db_one(
         'SELECT u.status, u.password, s.auto_logout_timer
@@ -401,11 +405,18 @@ function require_login(bool $touch = true): int
           WHERE u.id = ? LIMIT 1',
         [$uid]
     );
-    if (!$u || in_array(strtolower((string) $u['status']), ['blocked', 'suspended', 'banned', 'deleted'], true)) {
+    $st = strtolower((string) ($u['status'] ?? ''));
+    if ($u && in_array($st, ['blocked', 'suspended', 'banned'], true)) {
+        // Tell the member why they were signed out instead of a silent bounce to the login page.
+        logout_with_message($st === 'suspended'
+            ? 'Your account is suspended, so you were logged out. Use the contact page to ask the site team about it.'
+            : 'Your account has been blocked, so you were logged out. Use the contact page to ask the site team about it.', 403);
+    }
+    if (!$u || $st === 'deleted') {
         logout_all();
         if (is_ajax_request())
             json_response(['success' => false, 'error' => 'Account unavailable'], 403);
-        redirect('login.php');
+        redirect(route('login'));
     }
 
     // Password changed/reset elsewhere -> this session is no longer valid.
@@ -439,7 +450,7 @@ function require_admin(array $roles = []): string
     if ($adminId <= 0 || empty($_SESSION['adminname']) || empty($_SESSION['role'])) {
         if (is_ajax_request())
             json_response(['success' => false, 'error' => 'Admin login required'], 401);
-        redirect('login.php');
+        redirect(route('login', ['tab' => 'admin']));
     }
     // Re-check against DB so a deleted/demoted admin loses access immediately.
     $row = db_one('SELECT id, adminname, role, password FROM admins WHERE id = ?', [$adminId]);
@@ -451,7 +462,13 @@ function require_admin(array $roles = []): string
         logout_all();
         if (is_ajax_request())
             json_response(['success' => false, 'error' => 'Admin login required'], 401);
-        redirect('login.php');
+        // Say why on the admin login tab (password changed elsewhere, or account removed).
+        session_id(session_create_id());
+        session_start();
+        $_SESSION['error'] = $row
+            ? 'Your admin password was changed, so you were logged out. Log in with the new password.'
+            : 'Your admin account no longer exists, so you were logged out. Ask a superadmin if you still need access.';
+        redirect(route('login', ['tab' => 'admin']));
     }
     $_SESSION['adminname'] = $row['adminname'];
     $_SESSION['role'] = $row['role'];
@@ -597,12 +614,20 @@ function delete_upload(?string $relPath): void
         @unlink($full);
 }
 
-/** Safe <img src> for user-controlled paths: only local uploads/ or bundled default. */
-function avatar_url(?string $path, string $default = 'assets/img/default-avatar.png'): string
+/** Safe absolute <img src> for user-controlled paths: local uploads/, Google profile photos, or the bundled default. */
+function avatar_url(?string $path, string $default = ''): string
 {
-    if ($path && preg_match('~^uploads/[A-Za-z0-9_.-]+$~', $path))
-        return $path;
+    // Missing files (deleted or never uploaded) fall back to the default instead of a broken image.
+    if ($path && preg_match('~^uploads/[A-Za-z0-9_.-]+$~', $path) && is_file(PUBLIC_ROOT . '/' . $path))
+        return url($path);
     if ($path && preg_match('~^https://[a-z0-9.-]*googleusercontent\.com/~i', $path))
         return $path;
-    return $default;
+    if ($default !== '') {
+        // Older callers pass a site-relative default such as 'assets/img/x.png': make it absolute.
+        return preg_match('~^https?://~i', $default) ? $default : url($default);
+    }
+    return asset('img/default-avatar.svg');
 }
+
+// ---------------------------------------------------------------- routes: route(), asset(), media_url()
+require_once __DIR__ . '/routes.php';

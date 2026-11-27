@@ -24,6 +24,7 @@ function contact_field(string $key, bool $singleLine = true): string
     return $v;
 }
 
+/** Field errors keyed by field name; 'form' holds problems that are not about one field. */
 $errors = [];
 $old = ['name' => '', 'email' => (string) ($_SESSION['email'] ?? ''), 'subject' => '', 'message' => ''];
 
@@ -34,8 +35,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
     // message was sent so the bot learns nothing, but store and send nothing.
     $trap = $_POST['website'] ?? '';
     if (!is_string($trap) || trim($trap) !== '') {
-        flash('contact_success', 'Thank you. Your message has been sent.');
-        redirect('contact.php');
+        flash('success', 'Message sent');
+        redirect(route('contact'));
     }
 
     $old = [
@@ -45,22 +46,22 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         'message' => contact_field('message', false),
     ];
 
-    $labels = ['name' => 'Your name', 'subject' => 'Subject', 'message' => 'Message'];
+    $labels = ['name' => 'your name', 'subject' => 'a subject', 'message' => 'your message'];
     foreach ($labels as $key => $label) {
         [$min, $max] = CONTACT_LIMITS[$key];
         $len = mb_strlen(trim($old[$key]));
         if ($len < $min) {
-            $errors[] = "{$label} must be at least {$min} characters.";
+            $errors[$key] = 'Enter ' . $label . ' (at least ' . $min . ' characters).';
         } elseif ($len > $max) {
-            $errors[] = "{$label} can be at most {$max} characters.";
+            $errors[$key] = 'This is ' . number_format($len) . ' characters long. Shorten it to ' . number_format($max) . ' or fewer.';
         }
     }
     if (mb_strlen($old['email']) > CONTACT_LIMITS['email'][1] || !filter_var($old['email'], FILTER_VALIDATE_EMAIL)) {
-        $errors[] = 'Please enter a valid email address so we can reply.';
+        $errors['email'] = 'Enter a full email address, like name@example.com, so the reply can reach you.';
     }
 
     if (!$errors && !rate_limit('contact', 3, 3600)) {
-        $errors[] = 'You have sent several messages in the last hour. Please wait a while before sending another one.';
+        $errors['form'] = 'You have already sent 3 messages in the last hour. Try again in an hour; your text is kept in the form below.';
     }
 
     if (!$errors) {
@@ -98,16 +99,27 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST') {
         }
 
         if ($saved || $mailed) {
-            flash('contact_success', 'Thank you, ' . $name . '. Your message has been sent. You will get a reply at ' . $email . ' when the owner has read it.');
-            redirect('contact.php'); // PRG: a refresh will not send it again
+            flash('success', 'Message sent');
+            flash('contact_success', 'Thanks, ' . $name . '. The owner will reply to ' . $email . ' after reading it, usually within a few days.');
+            redirect(route('contact')); // PRG: a refresh will not send it again
         }
-        $errors[] = 'Sorry, your message could not be saved right now. Please try again later'
-            . (SITE_REPO_URL !== '' ? ' or open an issue on GitHub.' : '.');
+        $errors['form'] = 'Your message was not sent because the server could not save it. Try again in a few minutes'
+            . (SITE_REPO_URL !== '' ? ', or open an issue on GitHub.' : '.');
     }
 }
 
 $success = flash('contact_success');
 $issuesUrl = SITE_REPO_URL !== '' ? rtrim(SITE_REPO_URL, '/') . '/issues' : '';
+
+/** Attributes for an input: aria-invalid and aria-describedby pointing at its help and error text. */
+$fieldAttrs = static function (string $key, string $helpId = '') use ($errors): string {
+    $ids = array_filter([$helpId, isset($errors[$key]) ? 'c-' . $key . '-err' : '']);
+    $out = $ids ? ' aria-describedby="' . e(implode(' ', $ids)) . '"' : '';
+    return $out . (isset($errors[$key]) ? ' aria-invalid="true"' : '');
+};
+$fieldError = static function (string $key) use ($errors): string {
+    return isset($errors[$key]) ? '<p class="sf-error" id="c-' . e($key) . '-err">' . e($errors[$key]) . '</p>' : '';
+};
 
 public_header(
     'Contact',
@@ -156,10 +168,10 @@ public_header(
                 </dl>
 
                 <div class="pub-callout">
-                    <i class="bi bi-info-circle" aria-hidden="true"></i>
+                    <i class="bi bi-shield-lock" aria-hidden="true"></i>
                     <div>
                         <p><strong>Never send your password.</strong> Nobody from SocialFlow will ever ask for it, by email, message or this form.
-                        If you cannot log in, use <a href="forget.php">Forgot password</a> on the login page.</p>
+                        If you cannot log in, use <a href="<?= e(route('forgot')) ?>">Forgot password</a> on the login page.</p>
                     </div>
                 </div>
 
@@ -167,70 +179,76 @@ public_header(
                     <i class="bi bi-person-x" aria-hidden="true"></i>
                     <div>
                         <p>Want to delete your account? You can do it yourself: log in, open Settings and choose Delete account.
-                        The <a href="help.php">Help page</a> has the steps, and the <a href="privacy.php">Privacy Policy</a> explains what is removed.</p>
+                        The <a href="<?= e(route('help')) ?>#delete">help centre</a> has the steps, and the <a href="<?= e(route('privacy')) ?>">privacy policy</a> explains what is removed.</p>
                     </div>
                 </div>
             </div>
 
-            <div class="pub-card">
+            <div class="pub-formpanel">
                 <h2 class="h4" id="form-title">Send a message</h2>
-                <p>All fields are required. Your message is only read by the site owner.</p>
+                <p>All fields are required. Only the site owner reads your message.</p>
 
                 <?php if ($success): ?>
-                    <div class="alert alert-success" role="status"><?= e($success) ?></div>
+                    <div class="sf-alert sf-alert--ok" role="status"><i class="bi bi-check-circle-fill" aria-hidden="true"></i><div><strong>Message sent.</strong><?= e($success) ?></div></div>
                 <?php endif; ?>
-                <?php if ($errors): ?>
-                    <div class="alert alert-danger" role="alert">
-                        <?php foreach ($errors as $err): ?><div><?= e($err) ?></div><?php endforeach; ?>
-                    </div>
+                <?php if (isset($errors['form'])): ?>
+                    <div class="sf-alert sf-alert--error" role="alert"><i class="bi bi-exclamation-circle-fill" aria-hidden="true"></i><div><?= e($errors['form']) ?></div></div>
+                <?php elseif ($errors): ?>
+                    <div class="sf-alert sf-alert--error" role="alert"><i class="bi bi-exclamation-circle-fill" aria-hidden="true"></i><div>Your message was not sent. Fix the <?= count($errors) === 1 ? 'field' : count($errors) . ' fields' ?> marked below, then send it again.</div></div>
                 <?php endif; ?>
 
-                <form class="pub-form" method="post" action="contact.php" aria-labelledby="form-title">
+                <form method="post" action="<?= e(route('contact')) ?>" aria-labelledby="form-title" novalidate>
                     <?= csrf_field() ?>
 
-                    <div class="pub-hp" aria-hidden="true">
+                    <div class="sf-hp" aria-hidden="true">
                         <label for="c-website">Leave this field empty</label>
                         <input type="text" id="c-website" name="website" value="" tabindex="-1" autocomplete="off">
                     </div>
 
-                    <div class="mb-3">
-                        <label class="form-label" for="c-name">Your name</label>
-                        <input class="form-control" type="text" id="c-name" name="name" autocomplete="name"
+                    <div class="sf-field">
+                        <label class="sf-label" for="c-name">Your name</label>
+                        <input class="sf-input" type="text" id="c-name" name="name" autocomplete="name"
                                minlength="<?= CONTACT_LIMITS['name'][0] ?>" maxlength="<?= CONTACT_LIMITS['name'][1] ?>"
-                               value="<?= e($old['name']) ?>" required>
+                               value="<?= e($old['name']) ?>" required<?= $fieldAttrs('name') ?>>
+                        <?= $fieldError('name') ?>
                     </div>
 
-                    <div class="mb-3">
-                        <label class="form-label" for="c-email">Your email</label>
-                        <input class="form-control" type="email" id="c-email" name="email" autocomplete="email"
+                    <div class="sf-field">
+                        <label class="sf-label" for="c-email">Your email</label>
+                        <input class="sf-input" type="email" id="c-email" name="email" autocomplete="email"
                                maxlength="<?= CONTACT_LIMITS['email'][1] ?>" value="<?= e($old['email']) ?>"
-                               aria-describedby="c-email-help" required>
-                        <div class="form-text" id="c-email-help">Used only to reply to you.</div>
+                               required<?= $fieldAttrs('email', 'c-email-help') ?>>
+                        <p class="sf-help" id="c-email-help">Used only to reply to you.</p>
+                        <?= $fieldError('email') ?>
                     </div>
 
-                    <div class="mb-3">
-                        <label class="form-label" for="c-subject">Subject</label>
-                        <input class="form-control" type="text" id="c-subject" name="subject"
+                    <div class="sf-field">
+                        <label class="sf-label" for="c-subject">Subject</label>
+                        <input class="sf-input" type="text" id="c-subject" name="subject"
                                minlength="<?= CONTACT_LIMITS['subject'][0] ?>" maxlength="<?= CONTACT_LIMITS['subject'][1] ?>"
-                               value="<?= e($old['subject']) ?>" required>
+                               value="<?= e($old['subject']) ?>" required<?= $fieldAttrs('subject') ?>>
+                        <?= $fieldError('subject') ?>
                     </div>
 
-                    <div class="mb-3">
-                        <label class="form-label" for="c-message">Message</label>
-                        <textarea class="form-control" id="c-message" name="message" rows="6"
+                    <div class="sf-field">
+                        <label class="sf-label" for="c-message">Message</label>
+                        <textarea class="sf-textarea" id="c-message" name="message" rows="6" data-autogrow
                                   minlength="<?= CONTACT_LIMITS['message'][0] ?>" maxlength="<?= CONTACT_LIMITS['message'][1] ?>"
-                                  aria-describedby="c-message-help" required><?= e($old['message']) ?></textarea>
-                        <div class="form-text" id="c-message-help">Between <?= CONTACT_LIMITS['message'][0] ?> and <?= number_format(CONTACT_LIMITS['message'][1]) ?> characters.</div>
+                                  required<?= $fieldAttrs('message', 'c-message-help') ?>><?= e($old['message']) ?></textarea>
+                        <p class="sf-help" id="c-message-help">Between <?= CONTACT_LIMITS['message'][0] ?> and <?= number_format(CONTACT_LIMITS['message'][1]) ?> characters.</p>
+                        <?= $fieldError('message') ?>
                     </div>
 
-                    <p class="form-text">
-                        By sending this form you agree that your name, email and message are stored so the owner can reply.
-                        See the <a href="privacy.php">Privacy Policy</a>.
+                    <p class="sf-help">
+                        Sending this form stores your name, email and message so the owner can reply.
+                        See the <a href="<?= e(route('privacy')) ?>">privacy policy</a>.
                     </p>
 
-                    <button class="btn pub-btn pub-btn-primary" type="submit">
-                        <i class="bi bi-send" aria-hidden="true"></i> Send message
-                    </button>
+                    <div class="sf-form-actions">
+                        <button class="sf-btn sf-btn--primary" type="submit">
+                            <i class="bi bi-send" aria-hidden="true"></i>Send message
+                        </button>
+                    </div>
                 </form>
             </div>
         </div>

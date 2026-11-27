@@ -1,11 +1,42 @@
 <?php
 /**
- * inc_feed_lib.php — shared post/like/comment logic for feed.php and post.php.
- * Must be loaded after app.php:  require_once __DIR__ . '/feed_lib.php';
+ * feed_lib.php — posts, likes, comments and the thread markup, shared by user/feed.php,
+ * user/post.php and user/profile.php. Load after app.php:
  *
- * Post media is still stored inside posts.content as "text||MEDIA||uploads/file.ext"
- * (format kept for compatibility with admin_post.php). User text can never contain
- * the delimiter (it is stripped on save) and media paths are validated on render.
+ *   require_once dirname(__DIR__) . '/includes/feed_lib.php';
+ *
+ * ---------------------------------------------------------------------------------------
+ * PUBLIC API (keep these signatures stable — other pages call them)
+ *
+ *   feed_fetch_posts(int $viewerId, array $filters = [], ?bool &$hasMore = null): array
+ *       Posts the viewer is allowed to see, newest first, ready for feed_render_post().
+ *       $filters:
+ *         'author_id'      => ?int   only this author's posts (null = everyone visible)
+ *         'page'           => int    1-based page (FEED_PAGE_SIZE per page)
+ *         'per_page'       => int    optional, 1..50
+ *         'include_drafts' => bool   also return drafts — only honoured when author_id is the viewer
+ *       Privacy: own posts always; other authors must be active (not blocked/suspended), the
+ *       post must be published, and authors in privacy_mode 'private' are visible to followers only.
+ *       $hasMore (by reference) is set to true when another page exists.
+ *
+ *   feed_render_post(array $post, int $viewerId, array $opts = []): string
+ *       One <li class="sf-post"> for an <ol class="sf-thread">. $post is a row from
+ *       feed_fetch_posts() / feed_fetch_post(). $opts:
+ *         'comments' => 'preview' (default: latest 2 + "View all" link) | 'all' | 'none'
+ *         'new'      => bool  add sf-post--new (the slide-in moment)
+ *         'single'   => bool  the post page: comment form always open, delete returns to the feed
+ *
+ *   feed_client_script(): string
+ *       The <script> tag that wires likes, comments, edit, delete, share, drafts and the
+ *       composer. Echo it once on any page that renders posts (before app_footer()).
+ *       Every action POSTs to route('post') (user/post.php), which calls feed_handle_action().
+ *
+ *   feed_people_you_may_know(int $viewerId, int $limit = 4): array  +  feed_render_suggestions()
+ *       Real active users the viewer does not follow yet, friends-of-friends first.
+ *
+ * Storage note: post media is stored inside posts.content as "text||MEDIA||uploads/file.ext"
+ * (kept for compatibility with the admin posts page). User text can never contain the
+ * delimiter (it is stripped on save) and media paths are validated on render.
  */
 
 if (!defined('APP_BOOTSTRAPPED')) {
@@ -15,15 +46,20 @@ if (!defined('APP_BOOTSTRAPPED')) {
 
 require_once __DIR__ . '/notify.php';
 
-const FEED_MEDIA_DELIM   = '||MEDIA||';
-const FEED_POST_MAX      = 5000;
-const FEED_COMMENT_MAX   = 1000;
-const FEED_PAGE_SIZE     = 20;
+const FEED_MEDIA_DELIM = '||MEDIA||';
+const FEED_POST_MAX    = 5000;
+const FEED_COMMENT_MAX = 1000;
+const FEED_PAGE_SIZE   = 20;
+const FEED_PREVIEW_COMMENTS = 2;
+/** Users with these statuses are hidden from everyone else. */
+const FEED_HIDDEN_STATUS_SQL = "('blocked','suspended','banned','deleted')";
+
+// ======================================================================= content + media
 
 /** Split stored content into [text, mediaPath|null]. Invalid/external media paths are dropped. */
 function feed_split_content(?string $content): array
 {
-    $parts = explode(FEED_MEDIA_DELIM, (string)$content, 2);
+    $parts = explode(FEED_MEDIA_DELIM, (string) $content, 2);
     $text = $parts[0];
     $media = isset($parts[1]) ? trim($parts[1]) : '';
     return [$text, feed_valid_media_path($media) ? $media : null];
@@ -52,25 +88,38 @@ function feed_media_info(string $path): ?array
     return $map[$ext] ?? null;
 }
 
-/** HTML for a post's media element (empty string when there is none / invalid). */
-function feed_render_media(?string $path): string
+/** Absolute URL of a stored media path: media_url() for normal names, encoded URL for legacy names. */
+function feed_media_src(string $path): string
+{
+    // A file that was deleted from uploads/ would only show as a broken image: render no media instead.
+    if (!feed_valid_media_path($path) || !is_file(PUBLIC_ROOT . '/' . $path)) return '';
+    $u = media_url($path);
+    if ($u !== '') return $u;
+    return feed_valid_media_path($path) ? url('uploads/' . rawurlencode(substr($path, 8))) : '';
+}
+
+/** <figure class="sf-post__media"> for a post's media ('' when there is none / invalid). */
+function feed_render_media(?string $path, string $authorName = ''): string
 {
     if (!$path || !feed_valid_media_path($path)) return '';
     $info = feed_media_info($path);
-    if (!$info) return '';
-    $src = e('uploads/' . rawurlencode(substr($path, 8)));
+    $src = feed_media_src($path);
+    if (!$info || $src === '') return '';
     [$kind, $mime] = $info;
     if ($kind === 'image') {
-        return '<img src="' . $src . '" class="post-media" alt="Post image" loading="lazy">';
+        $alt = $authorName !== '' ? 'Photo shared by ' . $authorName : 'Shared photo';
+        return '<figure class="sf-post__media"><img src="' . e($src) . '" alt="' . e($alt) . '" loading="lazy"></figure>';
     }
-    $tag = $kind === 'video' ? 'video' : 'audio';
-    return '<' . $tag . ' class="post-media" controls preload="metadata"><source src="' . $src . '" type="' . e($mime) . '"></' . $tag . '>';
+    if ($kind === 'video') {
+        return '<figure class="sf-post__media"><video controls preload="metadata" playsinline><source src="' . e($src) . '" type="' . e($mime) . '"></video></figure>';
+    }
+    return '<figure class="sf-post__media sf-post__media--audio"><audio controls preload="metadata"><source src="' . e($src) . '" type="' . e($mime) . '"></audio></figure>';
 }
 
 /** Store an uploaded audio file (save_upload() in app.php only handles images/videos). */
 function feed_save_audio(array $file): array
 {
-    if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) return ['error' => 'Upload failed.'];
+    if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) return ['error' => 'The upload did not finish. Try attaching the file again.'];
     if ($file['size'] <= 0 || $file['size'] > UPLOAD_MAX_BYTES) {
         return ['error' => 'File must be under ' . round(UPLOAD_MAX_BYTES / 1048576) . ' MB.'];
     }
@@ -101,7 +150,7 @@ function feed_detect_mime(string $tmp): string
 function feed_handle_media_upload(?array $file): array
 {
     if (!$file || !isset($file['error']) || $file['error'] === UPLOAD_ERR_NO_FILE) return ['path' => null];
-    if (is_array($file['error'])) return ['error' => 'Invalid upload.'];
+    if (is_array($file['error'])) return ['error' => 'Attach one file at a time.'];
     if ($file['error'] === UPLOAD_ERR_OK && is_uploaded_file($file['tmp_name'])
         && str_starts_with(feed_detect_mime($file['tmp_name']), 'audio/')) {
         $r = feed_save_audio($file);
@@ -111,7 +160,21 @@ function feed_handle_media_upload(?array $file): array
     return isset($r['error']) ? ['error' => $r['error']] : ['path' => $r['path']];
 }
 
-/** Clean user post text: trim, cap length, remove the media delimiter. */
+/** Delete a post's media file (only files inside uploads/). */
+function feed_delete_media(?string $media): void
+{
+    if (!$media) return;
+    if (preg_match('~^uploads/[A-Za-z0-9_.-]+$~', $media)) {
+        delete_upload($media);
+        return;
+    }
+    // Legacy file names (spaces etc.): unlink only if it is really inside uploads/.
+    $dir = realpath(PUBLIC_ROOT . '/uploads');
+    $full = realpath(PUBLIC_ROOT . '/' . $media);
+    if ($dir && $full && str_starts_with($full, $dir . DIRECTORY_SEPARATOR) && is_file($full)) @unlink($full);
+}
+
+/** Clean user text: strip the media delimiter and control characters, trim, cap length. */
 function feed_clean_text(string $text, int $max): string
 {
     $text = str_replace(FEED_MEDIA_DELIM, '', $text);
@@ -119,9 +182,46 @@ function feed_clean_text(string $text, int $max): string
     return mb_substr(trim($text), 0, $max);
 }
 
-/** A post the viewer may interact with: published, or the viewer's own. */
+// ======================================================================= time
+
+/** The database clock (timestamps are written by MySQL, so compare with MySQL's NOW()). */
+function feed_db_now(): int
+{
+    static $now = null;
+    if ($now === null) {
+        $row = db_one('SELECT NOW() AS n');
+        $now = $row ? (int) strtotime($row['n']) : time();
+    }
+    return $now;
+}
+
+/** Short relative time: "Just now", "5m", "3h", "Yesterday", "Mar 4", "Mar 4, 2024". */
+function feed_time_ago(?string $datetime): string
+{
+    $t = $datetime ? strtotime($datetime) : false;
+    if (!$t) return '';
+    $now = feed_db_now();
+    $d = max(0, $now - $t);
+    if ($d < 60) return 'Just now';
+    if ($d < 3600) return floor($d / 60) . 'm';
+    if ($d < 86400 && date('Y-m-d', $t) === date('Y-m-d', $now)) return floor($d / 3600) . 'h';
+    if (date('Y-m-d', $t) === date('Y-m-d', $now - 86400)) return 'Yesterday';
+    if ($d < 86400) return floor($d / 3600) . 'h';
+    if (date('Y', $t) === date('Y', $now)) return date('M j', $t);
+    return date('M j, Y', $t);
+}
+
+function feed_time_tag(?string $datetime): string
+{
+    $t = $datetime ? strtotime($datetime) : false;
+    if (!$t) return '';
+    return '<time datetime="' . e(date('Y-m-d\TH:i:s', $t)) . '" title="' . e(date('j F Y, H:i', $t)) . '">' . e(feed_time_ago($datetime)) . '</time>';
+}
+
+// ======================================================================= privacy + queries
+
 /**
- * SQL condition: may viewer $uid see posts written by "$alias.user_id"?
+ * SQL condition: may viewer ? see posts written by "$alias.user_id"?
  * Own posts always; posts of users whose privacy_mode is 'private' only when
  * the viewer follows them. Bind feed_privacy_params($uid) for its placeholders.
  */
@@ -137,73 +237,563 @@ function feed_privacy_params(int $uid): array
     return [$uid, $uid];
 }
 
+/** Columns every post row carries (needs "posts p JOIN users u", "LEFT JOIN user_profiles up"). */
+function feed_post_columns(): string
+{
+    return "p.id, p.user_id, p.content, p.status, p.created_at, p.updated_at,
+            u.first_name, u.last_name, up.profile_pic,
+            (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS like_count,
+            (SELECT COUNT(*) FROM post_comments pc WHERE pc.post_id = p.id) AS comment_count";
+}
+
+/**
+ * Posts the viewer may see, newest first, with likes/comments attached. See the API notes at the top.
+ */
+function feed_fetch_posts(int $viewerId, array $filters = ['author_id' => null, 'page' => 1, 'include_drafts' => false], ?bool &$hasMore = null): array
+{
+    $authorId = isset($filters['author_id']) && $filters['author_id'] !== null ? (int) $filters['author_id'] : null;
+    $page = min(10000, max(1, (int) ($filters['page'] ?? 1))); // cap: a huge page would overflow OFFSET
+    $perPage = min(50, max(1, (int) ($filters['per_page'] ?? FEED_PAGE_SIZE)));
+    $drafts = !empty($filters['include_drafts']) && $authorId !== null && $authorId === $viewerId;
+
+    $where = [];
+    $params = [];
+    if ($authorId !== null) {
+        $where[] = 'p.user_id = ?';
+        $params[] = $authorId;
+    }
+    if ($drafts) {
+        $where[] = "(p.status = 'published' OR (p.status = 'draft' AND p.user_id = ?))";
+        $params[] = $viewerId;
+    } else {
+        $where[] = "p.status = 'published'";
+    }
+    $where[] = "(p.user_id = ? OR u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . ")";
+    $params[] = $viewerId;
+    $where[] = feed_privacy_sql('p');
+    $params = array_merge($params, feed_privacy_params($viewerId));
+
+    $rows = db_all(
+        'SELECT ' . feed_post_columns() . '
+           FROM posts p
+           JOIN users u ON u.id = p.user_id
+           LEFT JOIN user_profiles up ON up.user_id = p.user_id
+          WHERE ' . implode(' AND ', $where) . '
+          ORDER BY p.created_at DESC, p.id DESC
+          LIMIT ? OFFSET ?',
+        array_merge($params, [$perPage + 1, ($page - 1) * $perPage])
+    );
+    $hasMore = count($rows) > $perPage;
+    return feed_attach_extras(array_slice($rows, 0, $perPage), $viewerId);
+}
+
+/** One post the viewer may see (published, or a draft of their own), with extras; null otherwise. */
+function feed_fetch_post(int $postId, int $viewerId): ?array
+{
+    if ($postId <= 0) return null;
+    $rows = db_all(
+        'SELECT ' . feed_post_columns() . '
+           FROM posts p
+           JOIN users u ON u.id = p.user_id
+           LEFT JOIN user_profiles up ON up.user_id = p.user_id
+          WHERE p.id = ?
+            AND (p.status = \'published\' OR p.user_id = ?)
+            AND (p.user_id = ? OR u.status NOT IN ' . FEED_HIDDEN_STATUS_SQL . ')
+            AND ' . feed_privacy_sql('p'),
+        array_merge([$postId, $viewerId, $viewerId], feed_privacy_params($viewerId))
+    );
+    $rows = feed_attach_extras($rows, $viewerId);
+    return $rows[0] ?? null;
+}
+
+/** Minimal row for permission checks: a published post (or own draft) the viewer may see. */
 function feed_get_visible_post(int $postId, int $uid): ?array
 {
     if ($postId <= 0) return null;
     return db_one(
-        "SELECT p.id, p.user_id, p.status, p.content FROM posts p
-          WHERE p.id = ? AND (p.status = 'published' OR p.user_id = ?) AND " . feed_privacy_sql('p'),
-        array_merge([$postId, $uid], feed_privacy_params($uid))
+        "SELECT p.id, p.user_id, p.status, p.content FROM posts p JOIN users u ON u.id = p.user_id
+          WHERE p.id = ? AND (p.status = 'published' OR p.user_id = ?)
+            AND (p.user_id = ? OR u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . ")
+            AND " . feed_privacy_sql('p'),
+        array_merge([$postId, $uid, $uid], feed_privacy_params($uid))
     );
 }
 
-function feed_fail(string $msg, int $status = 400): void
+/** The viewer's own drafts, newest first. */
+function feed_fetch_drafts(int $viewerId): array
 {
-    json_response(['success' => false, 'message' => $msg, 'error' => $msg], $status);
+    $rows = db_all(
+        'SELECT ' . feed_post_columns() . '
+           FROM posts p JOIN users u ON u.id = p.user_id LEFT JOIN user_profiles up ON up.user_id = p.user_id
+          WHERE p.user_id = ? AND p.status = \'draft\'
+          ORDER BY p.created_at DESC, p.id DESC LIMIT 50',
+        [$viewerId]
+    );
+    return feed_attach_extras($rows, $viewerId);
+}
+
+function feed_count_drafts(int $viewerId): int
+{
+    return (int) (db_one("SELECT COUNT(*) AS c FROM posts WHERE user_id = ? AND status = 'draft'", [$viewerId])['c'] ?? 0);
 }
 
 function feed_like_count(int $postId): int
 {
-    return (int)(db_one('SELECT COUNT(*) AS cnt FROM post_likes WHERE post_id = ?', [$postId])['cnt'] ?? 0);
+    return (int) (db_one('SELECT COUNT(*) AS cnt FROM post_likes WHERE post_id = ?', [$postId])['cnt'] ?? 0);
 }
 
 function feed_comment_count(int $postId): int
 {
-    return (int)(db_one('SELECT COUNT(*) AS cnt FROM post_comments WHERE post_id = ?', [$postId])['cnt'] ?? 0);
+    return (int) (db_one('SELECT COUNT(*) AS cnt FROM post_comments WHERE post_id = ?', [$postId])['cnt'] ?? 0);
 }
 
-/** AJAX: toggle like. Response {success, liked, like_count}. */
-function feed_action_toggle_like(int $uid): void
+/**
+ * Add 'liked' (bool) and 'comments' (list, oldest first) to each post row. Two queries total.
+ * Comments by hidden (blocked/suspended) users are left out, except the viewer's own.
+ */
+function feed_attach_extras(array $posts, int $uid): array
 {
-    if (!rate_limit('like', 60, 60)) feed_fail('You are doing that too fast. Please wait a moment.', 429);
-    $postId = post_int('post_id');
-    $post = feed_get_visible_post($postId, $uid);
-    if (!$post) feed_fail('Post not found.', 404);
+    if (!$posts) return $posts;
+    $ids = array_map(fn($p) => (int) $p['id'], $posts);
+    $in = implode(',', array_fill(0, count($ids), '?'));
 
-    // Delete first: if nothing was deleted the user had not liked it yet -> insert.
-    $del = db_query('DELETE FROM post_likes WHERE post_id = ? AND user_id = ?', [$postId, $uid]);
-    if ($del->affected_rows > 0) {
-        $liked = false;
-        removeNotification((int)$post['user_id'], $uid, 'like', $postId);
-    } else {
-        db_query('INSERT IGNORE INTO post_likes (post_id, user_id) VALUES (?, ?)', [$postId, $uid]);
-        $liked = true;
-        removeNotification((int)$post['user_id'], $uid, 'like', $postId); // de-duplicate
-        addNotification((int)$post['user_id'], $uid, 'like', $postId, 'liked your post');
+    $liked = [];
+    foreach (db_all("SELECT post_id FROM post_likes WHERE user_id = ? AND post_id IN ($in)", array_merge([$uid], $ids)) as $r) {
+        $liked[(int) $r['post_id']] = true;
     }
-    json_response(['success' => true, 'liked' => $liked, 'like_count' => feed_like_count($postId)]);
+    $comments = [];
+    $rows = db_all(
+        "SELECT c.id, c.post_id, c.user_id, c.comment, c.created_at, u.first_name, u.last_name, up.profile_pic
+           FROM post_comments c
+           JOIN users u ON u.id = c.user_id
+           LEFT JOIN user_profiles up ON up.user_id = c.user_id
+          WHERE c.post_id IN ($in) AND (c.user_id = ? OR u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . ")
+          ORDER BY c.created_at ASC, c.id ASC",
+        array_merge($ids, [$uid])
+    );
+    foreach ($rows as $r) {
+        $comments[(int) $r['post_id']][] = $r;
+    }
+    foreach ($posts as &$p) {
+        $p['liked'] = isset($liked[(int) $p['id']]);
+        $p['comments'] = $comments[(int) $p['id']] ?? [];
+        $p['comment_count'] = count($p['comments']);
+    }
+    unset($p);
+    return $posts;
 }
 
-/** AJAX: add comment. Response {success, comment_count, comment:{name,text}}. */
-function feed_action_add_comment(int $uid, string $displayName): void
+// ======================================================================= rendering
+
+function feed_person_name(array $row): string
 {
-    if (!rate_limit('comment', 20, 60)) feed_fail('You are commenting too fast. Please wait a moment.', 429);
+    $n = trim(($row['first_name'] ?? '') . ' ' . ($row['last_name'] ?? ''));
+    return $n !== '' ? $n : 'Former member';
+}
+
+/** True when the post text was changed after it was published (posts.updated_at moved on). */
+function feed_is_edited(array $post): bool
+{
+    if (($post['status'] ?? '') !== 'published' || empty($post['updated_at']) || empty($post['created_at'])) return false;
+    return strtotime($post['updated_at']) > strtotime($post['created_at']);
+}
+
+function feed_render_comment(array $c, int $viewerId, int $postOwnerId): string
+{
+    $cid = (int) $c['id'];
+    $name = feed_person_name($c);
+    $profile = route('profile', ['id' => (int) $c['user_id']]);
+    $canDelete = (int) $c['user_id'] === $viewerId || $postOwnerId === $viewerId;
+    ob_start(); ?>
+<li class="sf-comment" data-comment-id="<?= $cid ?>">
+    <a href="<?= e($profile) ?>" tabindex="-1" aria-hidden="true"><img class="sf-avatar" src="<?= e(avatar_url($c['profile_pic'] ?? null)) ?>" alt="" width="32" height="32" loading="lazy"></a>
+    <div class="sf-comment__bubble">
+        <div class="sf-comment__head"><a class="sf-name" href="<?= e($profile) ?>"><?= e($name) ?></a><?= feed_time_tag($c['created_at'] ?? null) ?></div>
+        <div class="sf-comment__body"><?= e($c['comment']) ?></div>
+    </div>
+    <?php if ($canDelete): ?>
+    <div class="sf-comment__tools">
+        <button type="button" class="sf-action" data-feed="delete-comment" data-comment-id="<?= $cid ?>">Delete<span class="sf-visually-hidden"> comment by <?= e($name) ?></span></button>
+    </div>
+    <?php endif; ?>
+</li>
+<?php
+    return (string) ob_get_clean();
+}
+
+/** One <li class="sf-post"> for an <ol class="sf-thread">. See the API notes at the top of this file. */
+function feed_render_post(array $post, int $viewerId, array $opts = []): string
+{
+    static $seq = 0;
+    $seq++;
+    [$text, $media] = feed_split_content($post['content'] ?? '');
+    $id = (int) $post['id'];
+    $authorId = (int) $post['user_id'];
+    $own = $authorId === $viewerId;
+    $draft = ($post['status'] ?? 'published') === 'draft';
+    $name = feed_person_name($post);
+    $profile = route('profile', ['id' => $authorId]);
+    $postUrl = route('post', ['id' => $id]);
+    $liked = !empty($post['liked']);
+    $likes = (int) ($post['like_count'] ?? 0);
+    $comments = $post['comments'] ?? [];
+    $commentCount = count($comments);
+    $mode = $opts['comments'] ?? 'preview';
+    $single = !empty($opts['single']);
+    if ($mode === 'preview' && $commentCount > FEED_PREVIEW_COMMENTS) {
+        $shown = array_slice($comments, -FEED_PREVIEW_COMMENTS);
+    } else {
+        $shown = $mode === 'none' ? [] : $comments;
+    }
+    $menuId = 'sf-pm-' . $id . '-' . $seq;
+    $classes = 'sf-post' . (!empty($opts['new']) ? ' sf-post--new' : '') . ($draft ? ' sf-post--draft' : '');
+    $me = function_exists('sf_current_member') ? sf_current_member() : null;
+
+    ob_start(); ?>
+<li class="<?= $classes ?>" data-post-id="<?= $id ?>"<?= $single ? ' data-single' : '' ?>>
+    <a class="sf-post__node" href="<?= e($profile) ?>" aria-label="<?= e($name) ?>"><img class="sf-avatar" src="<?= e(avatar_url($post['profile_pic'] ?? null)) ?>" alt="" width="44" height="44" loading="lazy"></a>
+    <div class="sf-post__main">
+        <header class="sf-post__head">
+            <a class="sf-name" href="<?= e($profile) ?>"><?= e($name) ?></a>
+            <?php if ($draft): ?>
+                <span class="sf-badge">Draft</span>
+            <?php else: ?>
+                <a class="sf-post__time" href="<?= e($postUrl) ?>"><?= feed_time_tag($post['created_at'] ?? null) ?></a>
+            <?php endif; ?>
+            <span class="sf-post__edited"<?= feed_is_edited($post) ? '' : ' hidden' ?>>Edited</span>
+        </header>
+        <div class="sf-post__body" data-post-text><?= e($text) ?></div>
+        <?= feed_render_media($media, $name) ?>
+        <div class="sf-post__actions">
+            <?php if ($draft): ?>
+                <button type="button" class="sf-btn sf-btn--primary sf-btn--sm" data-feed="publish-draft">Publish draft</button>
+            <?php else: ?>
+                <button type="button" class="sf-action<?= $liked ? ' is-liked' : '' ?>" data-feed="like" aria-pressed="<?= $liked ? 'true' : 'false' ?>">
+                    <i class="bi <?= $liked ? 'bi-heart-fill' : 'bi-heart' ?>" aria-hidden="true"></i><span data-like-count><?= $likes ?></span><span class="sf-visually-hidden"> <?= $likes === 1 ? 'like' : 'likes' ?>, like this post</span>
+                </button>
+                <a class="sf-action" href="<?= e($postUrl) ?>#comments" data-feed="comment" aria-label="Comment, <?= $commentCount ?> <?= $commentCount === 1 ? 'comment' : 'comments' ?>">
+                    <i class="bi bi-chat" aria-hidden="true"></i><span data-comment-count><?= $commentCount ?></span>
+                </a>
+                <button type="button" class="sf-action" data-feed="share" data-share-url="<?= e($postUrl) ?>">
+                    <i class="bi bi-link-45deg" aria-hidden="true"></i>Share
+                </button>
+            <?php endif; ?>
+            <?php if ($own): ?>
+            <div class="sf-menuwrap">
+                <button type="button" class="sf-action" data-sf-menu aria-controls="<?= e($menuId) ?>" aria-label="More options for this post"><i class="bi bi-three-dots" aria-hidden="true"></i></button>
+                <div class="sf-menu" id="<?= e($menuId) ?>" hidden>
+                    <button type="button" class="sf-menu__item" data-feed="edit"><i class="bi bi-pencil" aria-hidden="true"></i>Edit post</button>
+                    <hr class="sf-menu__sep">
+                    <button type="button" class="sf-menu__item sf-menu__item--danger" data-feed="delete"><i class="bi bi-trash3" aria-hidden="true"></i><?= $draft ? 'Delete draft' : 'Delete post' ?></button>
+                </div>
+            </div>
+            <?php endif; ?>
+        </div>
+        <?php if (!$draft && $mode !== 'none'): ?>
+            <ol class="sf-comments" id="<?= $single ? 'comments' : 'comments-' . $id ?>"<?= $shown ? '' : ' hidden' ?>>
+                <?php foreach ($shown as $c) echo feed_render_comment($c, $viewerId, $authorId); ?>
+            </ol>
+            <?php if ($mode === 'preview' && $commentCount > count($shown)): ?>
+                <p class="sf-post__more"><a href="<?= e($postUrl) ?>#comments">View all <?= $commentCount ?> comments</a></p>
+            <?php endif; ?>
+            <form class="sf-comment-form" method="post" action="<?= e(route('post')) ?>" data-feed="comment-form"<?= $single ? '' : ' hidden' ?>>
+                <?= csrf_field() ?>
+                <input type="hidden" name="action" value="add_comment">
+                <input type="hidden" name="post_id" value="<?= $id ?>">
+                <input type="hidden" name="return" value="<?= e($postUrl) ?>">
+                <img class="sf-avatar sf-avatar--sm" src="<?= e($me['avatar'] ?? avatar_url(null)) ?>" alt="" width="32" height="32">
+                <label class="sf-visually-hidden" for="c-<?= e($menuId) ?>">Write a comment</label>
+                <input class="sf-input" id="c-<?= e($menuId) ?>" name="comment" maxlength="<?= FEED_COMMENT_MAX ?>" placeholder="Write a comment" autocomplete="off" required>
+                <button type="submit" class="sf-btn sf-btn--quiet sf-btn--sm">Comment</button>
+            </form>
+        <?php endif; ?>
+    </div>
+</li>
+<?php
+    return (string) ob_get_clean();
+}
+
+/**
+ * The composer <li class="sf-post sf-composer"> (text + optional photo/video, publish or save draft).
+ * Works without JavaScript (multipart POST to route('post')); feed.js upgrades it to AJAX and slides the
+ * new post into the page's [data-feed-thread] list, or goes to $afterPublishUrl when the page has none.
+ */
+function feed_render_composer(string $returnUrl, string $placeholder = 'What are you up to?', string $afterPublishUrl = ''): string
+{
+    $me = sf_current_member();
+    $mb = (int) round(UPLOAD_MAX_BYTES / 1048576);
+    ob_start(); ?>
+<li class="sf-post sf-composer">
+    <span class="sf-post__node"><img class="sf-avatar" src="<?= e($me['avatar'] ?? avatar_url(null)) ?>" alt="" width="44" height="44"></span>
+    <form class="sf-post__main" method="post" action="<?= e(route('post')) ?>" enctype="multipart/form-data" data-feed="composer"<?= $afterPublishUrl !== '' ? ' data-after-publish="' . e($afterPublishUrl) . '"' : '' ?> data-max-bytes="<?= (int) UPLOAD_MAX_BYTES ?>" data-max-mb="<?= $mb ?>">
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="create_post">
+        <input type="hidden" name="return" value="<?= e($returnUrl) ?>">
+        <label class="sf-visually-hidden" for="composer">Write a post</label>
+        <textarea class="sf-textarea" id="composer" name="post_content" rows="1" maxlength="<?= FEED_POST_MAX ?>" placeholder="<?= e($placeholder) ?>" data-autogrow></textarea>
+        <div class="sf-composer__file" data-feed="file-chip" hidden>
+            <i class="bi bi-paperclip" aria-hidden="true"></i><span class="sf-truncate" data-file-name></span>
+            <button type="button" class="sf-action" data-feed="file-clear" aria-label="Remove attachment"><i class="bi bi-x-lg" aria-hidden="true"></i></button>
+        </div>
+        <p class="sf-error" data-feed="composer-error" role="alert" hidden></p>
+        <div class="sf-composer__bar">
+            <label class="sf-action sf-composer__attach">
+                <i class="bi bi-image" aria-hidden="true"></i><span>Photo or video</span>
+                <input type="file" name="post_media" class="sf-visually-hidden" accept="image/jpeg,image/png,image/gif,image/webp,video/mp4,video/webm,video/ogg">
+            </label>
+            <span class="sf-composer__hint sf-xs sf-muted">Up to <?= $mb ?> MB</span>
+            <button type="submit" class="sf-btn sf-btn--quiet sf-btn--sm" name="post_status" value="draft">Save draft</button>
+            <button type="submit" class="sf-btn sf-btn--primary sf-btn--sm" name="post_status" value="published">Publish post</button>
+        </div>
+    </form>
+</li>
+<?php
+    return (string) ob_get_clean();
+}
+
+/** <script> that wires every post control on the page. Echo once, before app_footer(). */
+function feed_client_script(): string
+{
+    return '<script src="' . e(asset('js/feed.js')) . '" defer'
+        . ' data-endpoint="' . e(route('post')) . '"'
+        . ' data-feed-url="' . e(route('feed')) . '"'
+        . ' data-comment-max="' . FEED_COMMENT_MAX . '"'
+        . ' data-post-max="' . FEED_POST_MAX . '"></script>';
+}
+
+// ======================================================================= suggestions (aside)
+
+/** Active users the viewer does not follow yet: friends-of-friends first, then the newest members. */
+function feed_people_you_may_know(int $viewerId, int $limit = 4): array
+{
+    $limit = max(1, min(10, $limit));
+    return db_all(
+        "SELECT u.id, u.first_name, u.last_name, up.profile_pic, u.created_at,
+                (SELECT COUNT(*) FROM followers f1 JOIN followers f2 ON f2.follower_id = f1.following_id
+                  WHERE f1.follower_id = ? AND f2.following_id = u.id) AS mutual,
+                (SELECT CONCAT(m.first_name, ' ', m.last_name) FROM followers f1
+                   JOIN followers f2 ON f2.follower_id = f1.following_id
+                   JOIN users m ON m.id = f1.following_id
+                  WHERE f1.follower_id = ? AND f2.following_id = u.id LIMIT 1) AS via_name
+           FROM users u
+           LEFT JOIN user_profiles up ON up.user_id = u.id
+          WHERE u.id <> ? AND u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . "
+            AND NOT EXISTS (SELECT 1 FROM followers f WHERE f.follower_id = ? AND f.following_id = u.id)
+            -- Private accounts are left out of suggestions (Settings promises this).
+            AND NOT EXISTS (SELECT 1 FROM settings ps WHERE ps.user_id = u.id AND ps.privacy_mode = 'private')
+          ORDER BY mutual DESC, u.created_at DESC, u.id DESC
+          LIMIT ?",
+        [$viewerId, $viewerId, $viewerId, $viewerId, $limit]
+    );
+}
+
+/** The "People you may know" panel. Follow works with and without JavaScript. */
+function feed_render_suggestions(int $viewerId, string $returnUrl): void
+{
+    $people = feed_people_you_may_know($viewerId);
+    ?>
+    <section class="sf-panel">
+        <div class="sf-panel__head">
+            <h2 class="sf-panel__title">People you may know</h2>
+            <a class="sf-small" href="<?= e(route('search')) ?>">See more</a>
+        </div>
+        <?php if (!$people): ?>
+            <p class="sf-small sf-muted">You follow everyone here already. New members will show up in this list.</p>
+        <?php else: ?>
+        <ul class="sf-list sf-people sf-people--compact">
+            <?php foreach ($people as $p):
+                $name = feed_person_name($p);
+                $joined = strtotime((string) $p['created_at']);
+                if ((int) $p['mutual'] > 0 && !empty($p['via_name'])) {
+                    $sub = 'Followed by ' . trim($p['via_name']);
+                } elseif ($joined && feed_db_now() - $joined < 14 * 86400) {
+                    $sub = 'New here';
+                } else {
+                    $sub = $joined ? 'Joined ' . date('F Y', $joined) : '';
+                }
+                $profile = route('profile', ['id' => (int) $p['id']]); ?>
+            <li class="sf-person">
+                <a href="<?= e($profile) ?>" tabindex="-1" aria-hidden="true"><img class="sf-avatar sf-avatar--md" src="<?= e(avatar_url($p['profile_pic'] ?? null)) ?>" alt="" width="36" height="36" loading="lazy"></a>
+                <div class="sf-list__main"><a class="sf-list__title sf-name" href="<?= e($profile) ?>"><?= e($name) ?></a><span class="sf-list__sub"><?= e($sub) ?></span></div>
+                <form method="post" action="<?= e(route('post')) ?>" data-feed="follow-form">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="action" value="follow_user">
+                    <input type="hidden" name="user_id" value="<?= (int) $p['id'] ?>">
+                    <input type="hidden" name="return" value="<?= e($returnUrl) ?>">
+                    <button type="submit" class="sf-btn sf-btn--primary sf-btn--sm" data-name="<?= e($p['first_name'] ?? $name) ?>">Follow<span class="sf-visually-hidden"> <?= e($name) ?></span></button>
+                </form>
+            </li>
+            <?php endforeach; ?>
+        </ul>
+        <?php endif; ?>
+    </section>
+    <?php
+}
+
+/** Small profile summary panel for the aside. */
+function feed_render_me_panel(int $viewerId): void
+{
+    $me = sf_current_member();
+    if (!$me) return;
+    $c = db_one(
+        // Same counting rules as the profile page: people with hidden accounts are not counted.
+        "SELECT (SELECT COUNT(*) FROM posts WHERE user_id = ? AND status = 'published') AS posts,
+                (SELECT COUNT(*) FROM followers f JOIN users u ON u.id = f.follower_id
+                  WHERE f.following_id = ? AND u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . ") AS followers,
+                (SELECT COUNT(*) FROM followers f JOIN users u ON u.id = f.following_id
+                  WHERE f.follower_id = ? AND u.status NOT IN " . FEED_HIDDEN_STATUS_SQL . ") AS following",
+        [$viewerId, $viewerId, $viewerId]
+    ) ?? ['posts' => 0, 'followers' => 0, 'following' => 0];
+    $profile = route('profile', ['id' => $viewerId]);
+    ?>
+    <section class="sf-panel sf-mecard">
+        <div class="sf-row">
+            <img class="sf-avatar" src="<?= e($me['avatar']) ?>" alt="" width="44" height="44">
+            <div class="sf-grow"><a class="sf-name sf-truncate" href="<?= e($profile) ?>"><?= e($me['name'] !== '' ? $me['name'] : 'Your profile') ?></a></div>
+        </div>
+        <dl class="sf-mecard__stats">
+            <div><dt><?= (int) $c['posts'] === 1 ? 'Post' : 'Posts' ?></dt><dd><?= (int) $c['posts'] ?></dd></div>
+            <div><dt><?= (int) $c['followers'] === 1 ? 'Follower' : 'Followers' ?></dt><dd><?= (int) $c['followers'] ?></dd></div>
+            <div><dt>Following</dt><dd><?= (int) $c['following'] ?></dd></div>
+        </dl>
+    </section>
+    <?php
+}
+
+// ======================================================================= actions (POST to user/post.php)
+
+/** Where a non-AJAX request goes back to: the posted "return" URL when it is on this site, else $fallback. */
+function feed_return_url(string $fallback): string
+{
+    $r = $_POST['return'] ?? '';
+    $base = rtrim(BASE_URL, '/') . '/';
+    if (is_string($r) && $r !== '' && strncasecmp($r, $base, strlen($base)) === 0 && !preg_match('~[\r\n\0\\\\]~', $r)) {
+        return $r;
+    }
+    return $fallback;
+}
+
+/** Error: JSON for fetch(), flash + redirect for a plain form post. */
+function feed_fail(string $msg, int $status = 400): void
+{
+    if (is_ajax_request()) {
+        json_response(['success' => false, 'message' => $msg, 'error' => $msg], $status);
+    }
+    flash('error', $msg);
+    redirect(feed_return_url(route('feed')));
+}
+
+/** Success: JSON for fetch(), flash + redirect for a plain form post. */
+function feed_ok(array $data, string $flashMsg = '', ?string $redirectTo = null): void
+{
+    if (is_ajax_request()) {
+        // The page is about to navigate away (e.g. deleting on the post page): show the toast there.
+        if ($flashMsg !== '' && ($_POST['flash_next'] ?? '') === '1') flash('success', $flashMsg);
+        json_response(['success' => true] + $data);
+    }
+    if ($flashMsg !== '') flash('success', $flashMsg);
+    redirect($redirectTo ?? feed_return_url(route('feed')));
+}
+
+/**
+ * Handle one POSTed action for the signed-in user. Call after require_login() on a POST.
+ * Always ends the request. Actions and JSON shapes (all include "success"):
+ *   create_post    post_content, post_status=published|draft, post_media(file) -> {post_id, status, html}
+ *   edit_post      post_id, post_content            -> {post_id, text, edited}
+ *   delete_post    post_id                           -> {post_id}
+ *   publish_draft  post_id                           -> {post_id}
+ *   toggle_like    post_id                           -> {liked, like_count}
+ *   add_comment    post_id, comment                  -> {comment_count, comment:{id,name,text,avatar,profile_url,time,can_delete}}
+ *   delete_comment comment_id                        -> {post_id, comment_count}
+ *   follow_user    user_id                           -> {status:'followed'}
+ */
+function feed_handle_action(int $uid): void
+{
+    // Body larger than post_max_size: PHP drops $_POST/$_FILES entirely (and the CSRF token with them).
+    if (!$_POST && !$_FILES && (int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+        feed_fail('That file is too large to upload. Choose one under ' . round(UPLOAD_MAX_BYTES / 1048576) . ' MB.', 413);
+    }
+    csrf_verify();
+    $action = is_string($_POST['action'] ?? null) ? $_POST['action'] : '';
+
+    switch ($action) {
+        case 'create_post':
+            feed_action_create_post($uid);
+        case 'edit_post':
+            feed_action_edit_post($uid);
+        case 'delete_post':
+            feed_action_delete_post($uid);
+        case 'publish_draft':
+            feed_action_publish_draft($uid);
+        case 'toggle_like':
+            feed_action_toggle_like($uid);
+        case 'add_comment':
+            feed_action_add_comment($uid);
+        case 'delete_comment':
+            feed_action_delete_comment($uid);
+        case 'follow_user':
+            feed_action_follow($uid);
+    }
+    feed_fail('That action is not available. Reload the page and try again.');
+}
+
+function feed_action_create_post(int $uid): void
+{
+    if (!rate_limit('create_post', 10, 300)) feed_fail('You have posted a lot in the last few minutes. Wait a moment, then try again.', 429);
+    $raw = $_POST['post_content'] ?? '';
+    $content = is_string($raw) ? feed_clean_text($raw, FEED_POST_MAX + 1) : '';
+    if (mb_strlen($content) > FEED_POST_MAX) feed_fail('Your post is longer than ' . FEED_POST_MAX . ' characters. Shorten it and publish again.');
+    $status = (($_POST['post_status'] ?? '') === 'draft') ? 'draft' : 'published';
+
+    $upload = feed_handle_media_upload($_FILES['post_media'] ?? null);
+    if (isset($upload['error'])) feed_fail($upload['error']);
+    $mediaPath = $upload['path'];
+    if ($content === '' && !$mediaPath) feed_fail('Your post is empty. Write something or attach a photo or video.');
+
+    $stored = $mediaPath ? $content . FEED_MEDIA_DELIM . $mediaPath : $content;
+    try {
+        db_query('INSERT INTO posts (user_id, content, status) VALUES (?, ?, ?)', [$uid, $stored, $status]);
+    } catch (Throwable $ex) {
+        if ($mediaPath) feed_delete_media($mediaPath);
+        throw $ex;
+    }
+    $postId = (int) db()->insert_id;
+    $html = '';
+    if (is_ajax_request()) {
+        $post = feed_fetch_post($postId, $uid);
+        $html = $post ? feed_render_post($post, $uid, ['new' => true]) : '';
+    }
+    feed_ok(
+        ['post_id' => $postId, 'status' => $status, 'html' => $html],
+        $status === 'draft' ? 'Draft saved' : 'Post published',
+        $status === 'draft' ? route('post', ['new' => 1]) : null
+    );
+}
+
+function feed_action_edit_post(int $uid): void
+{
+    if (!rate_limit('edit_post', 30, 300)) feed_fail('You have edited a lot in the last few minutes. Wait a moment, then try again.', 429);
     $postId = post_int('post_id');
-    $raw = $_POST['comment'] ?? '';
-    $comment = is_string($raw) ? feed_clean_text($raw, FEED_COMMENT_MAX + 1) : '';
-    if ($comment === '') feed_fail('Comment cannot be empty.');
-    if (mb_strlen($comment) > FEED_COMMENT_MAX) feed_fail('Comment is too long (max ' . FEED_COMMENT_MAX . ' characters).');
-    $post = feed_get_visible_post($postId, $uid);
-    if (!$post) feed_fail('Post not found.', 404);
+    $post = db_one('SELECT id, content, status FROM posts WHERE id = ? AND user_id = ?', [$postId, $uid]);
+    if (!$post) feed_fail('This post no longer exists or is not yours, so it cannot be edited.', 404);
 
-    db_query('INSERT INTO post_comments (post_id, user_id, comment) VALUES (?, ?, ?)', [$postId, $uid, $comment]);
-    addNotification((int)$post['user_id'], $uid, 'comment', $postId, 'commented on your post');
+    $raw = $_POST['post_content'] ?? '';
+    $text = is_string($raw) ? feed_clean_text($raw, FEED_POST_MAX + 1) : '';
+    if (mb_strlen($text) > FEED_POST_MAX) feed_fail('Your post is longer than ' . FEED_POST_MAX . ' characters. Shorten it and save again.');
+    [$oldText, $media] = feed_split_content($post['content']);
+    if ($text === '' && !$media) feed_fail('A post without a photo or video needs some text. Write something, or delete the post instead.');
 
-    json_response([
-        'success' => true,
-        'comment_count' => feed_comment_count($postId),
-        'comment' => ['name' => $displayName, 'text' => $comment],
-    ]);
+    if ($text !== $oldText) {
+        $stored = $media ? $text . FEED_MEDIA_DELIM . $media : $text;
+        db_query('UPDATE posts SET content = ?, updated_at = NOW() WHERE id = ? AND user_id = ?', [$stored, $postId, $uid]);
+    }
+    $fresh = db_one('SELECT status, created_at, updated_at FROM posts WHERE id = ?', [$postId]) ?? [];
+    $edited = ($text !== $oldText && ($fresh['status'] ?? '') === 'published') || feed_is_edited($fresh);
+    feed_ok(
+        ['post_id' => $postId, 'text' => $text, 'edited' => $edited],
+        'Changes saved',
+        route('post', ['id' => $postId])
+    );
 }
 
 /** Delete a post the user owns, with its likes, comments, notifications and media file. */
@@ -224,194 +814,119 @@ function feed_delete_post(int $postId, int $uid): bool
         throw $ex;
     }
     [, $media] = feed_split_content($post['content']);
-    if ($media && preg_match('~^uploads/[A-Za-z0-9_.-]+$~', $media)) {
-        delete_upload($media);
-    } elseif ($media) {
-        // Legacy file names (spaces etc.): unlink only if it is really inside uploads/.
-        $dir = realpath(PUBLIC_ROOT . '/uploads');
-        $full = realpath(PUBLIC_ROOT . '/' . $media);
-        if ($dir && $full && str_starts_with($full, $dir . DIRECTORY_SEPARATOR) && is_file($full)) @unlink($full);
-    }
+    feed_delete_media($media);
     return true;
 }
 
 function feed_action_delete_post(int $uid): void
 {
     $postId = post_int('post_id');
-    if (!feed_delete_post($postId, $uid)) feed_fail('Post not found or not yours.', 404);
-    json_response(['success' => true]);
+    if (!feed_delete_post($postId, $uid)) feed_fail('This post was already deleted or is not yours.', 404);
+    feed_ok(['post_id' => $postId], 'Post deleted', route('feed'));
 }
 
-/**
- * Add 'liked' (bool) and 'comments' (list) to each post row using two queries total.
- * Rows need 'id'.
- */
-function feed_attach_extras(array $posts, int $uid): array
+function feed_action_publish_draft(int $uid): void
 {
-    if (!$posts) return $posts;
-    $ids = array_map(fn($p) => (int)$p['id'], $posts);
-    $in = implode(',', array_fill(0, count($ids), '?'));
-
-    $liked = [];
-    foreach (db_all("SELECT post_id FROM post_likes WHERE user_id = ? AND post_id IN ($in)", array_merge([$uid], $ids)) as $r) {
-        $liked[(int)$r['post_id']] = true;
-    }
-    $comments = [];
-    $rows = db_all(
-        "SELECT c.post_id, c.comment, c.created_at, u.first_name
-           FROM post_comments c LEFT JOIN users u ON u.id = c.user_id
-          WHERE c.post_id IN ($in)
-          ORDER BY c.created_at ASC, c.id ASC",
-        $ids
+    $postId = post_int('post_id');
+    $res = db_query(
+        "UPDATE posts SET status = 'published', created_at = NOW(), updated_at = NOW() WHERE id = ? AND user_id = ? AND status = 'draft'",
+        [$postId, $uid]
     );
-    foreach ($rows as $r) {
-        $comments[(int)$r['post_id']][] = $r;
-    }
-    foreach ($posts as &$p) {
-        $p['liked'] = isset($liked[(int)$p['id']]);
-        $p['comments'] = $comments[(int)$p['id']] ?? [];
-    }
-    unset($p);
-    return $posts;
+    if ($res->affected_rows <= 0) feed_fail('This draft was already published or deleted. Reload the page to see the latest.', 404);
+    feed_ok(['post_id' => $postId], 'Draft published', route('post', ['id' => $postId]));
 }
 
-/** Render a published post card (shared markup for feed.php and post.php). */
-function feed_render_post_card(array $post, int $uid, bool $withShare = false): string
+/** Toggle like. Response {success, liked, like_count}. */
+function feed_action_toggle_like(int $uid): void
 {
-    [$text, $media] = feed_split_content($post['content']);
-    $id = (int)$post['id'];
-    $own = (int)$post['user_id'] === $uid;
-    $name = trim(($post['first_name'] ?? '') . ' ' . ($post['last_name'] ?? ''));
-    if ($name === '') $name = 'Deleted user';
-    $liked = !empty($post['liked']);
-    $comments = $post['comments'] ?? [];
-    $created = !empty($post['created_at']) ? date('M j, Y g:i A', strtotime($post['created_at'])) : '';
+    if (!rate_limit('like', 60, 60)) feed_fail('You are liking very quickly. Wait a moment, then try again.', 429);
+    $postId = post_int('post_id');
+    $post = feed_get_visible_post($postId, $uid);
+    if (!$post || $post['status'] !== 'published') feed_fail('This post is no longer available.', 404);
 
-    ob_start(); ?>
-    <div class="card post-card" data-postid="<?= $id ?>">
-      <div class="card-body position-relative">
-        <?php if ($own || $withShare): ?>
-          <div class="dropdown position-absolute" style="top:10px; right:10px;">
-            <button class="btn btn-sm btn-link p-0" type="button" data-bs-toggle="dropdown" aria-label="Post options"><i class="bi bi-three-dots-vertical"></i></button>
-            <ul class="dropdown-menu dropdown-menu-end">
-              <?php if ($own): ?>
-                <li><a class="dropdown-item delete-post" href="#" data-postid="<?= $id ?>">🗑️ Delete</a></li>
-              <?php endif; ?>
-              <?php if ($withShare): ?>
-                <li><a class="dropdown-item share-post" href="#" data-postid="<?= $id ?>">🔗 Share</a></li>
-              <?php endif; ?>
-            </ul>
-          </div>
-        <?php endif; ?>
-        <strong class="post-author"><?= e($name) ?></strong>
-        <?php if ($created): ?><div class="small text-muted"><?= e($created) ?></div><?php endif; ?>
-        <?php if ($text !== ''): ?><p class="post-content mb-1" style="white-space:pre-wrap"><?= e($text) ?></p><?php endif; ?>
-        <?= feed_render_media($media) ?>
-        <div class="d-flex align-items-center mt-2 mb-2">
-          <i class="bi <?= $liked ? 'bi-heart-fill red' : 'bi-heart' ?> like-heart" role="button" tabindex="0" aria-label="Like" data-postid="<?= $id ?>" style="cursor:pointer"></i>
-          <span class="ms-2 like-count" data-postid="<?= $id ?>"><?= (int)($post['like_count'] ?? 0) ?></span>&nbsp;Likes
-          <span class="ms-3">💬 Comments (<span class="comment-count" data-postid="<?= $id ?>"><?= count($comments) ?></span>)</span>
-        </div>
-        <div class="comment-section">
-          <?php foreach ($comments as $c): ?>
-            <div class="comment-box"><strong><?= e($c['first_name'] ?? 'Deleted user') ?>:</strong>
-              <span><?= e($c['comment']) ?></span>
-            </div>
-          <?php endforeach; ?>
-          <div class="d-flex mt-2 comment-form-row">
-            <input type="text" class="form-control me-2 comment-input" maxlength="<?= FEED_COMMENT_MAX ?>" placeholder="Write a comment..." aria-label="Write a comment">
-            <button class="btn btn-primary btn-sm add-comment" type="button">Comment</button>
-          </div>
-        </div>
-      </div>
-    </div>
-    <?php
-    return (string)ob_get_clean();
+    // Delete first: if nothing was deleted the user had not liked it yet -> insert.
+    $del = db_query('DELETE FROM post_likes WHERE post_id = ? AND user_id = ?', [$postId, $uid]);
+    if ($del->affected_rows > 0) {
+        $liked = false;
+        removeNotification((int) $post['user_id'], $uid, 'like', $postId);
+    } else {
+        db_query('INSERT IGNORE INTO post_likes (post_id, user_id) VALUES (?, ?)', [$postId, $uid]);
+        $liked = true;
+        removeNotification((int) $post['user_id'], $uid, 'like', $postId); // de-duplicate
+        addNotification((int) $post['user_id'], $uid, 'like', $postId, 'liked your post');
+    }
+    feed_ok(['liked' => $liked, 'like_count' => feed_like_count($postId)], '', route('post', ['id' => $postId]));
 }
 
-/** Shared client-side handlers for like / comment / delete / share (same-page POST endpoint). */
-function feed_client_script(): string
+function feed_action_add_comment(int $uid): void
 {
-    return <<<'HTML'
-<script>
-(function () {
-  function post(fd) {
-    return fetch(window.location.pathname, { method: 'POST', body: fd, headers: { 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest' } })
-      .then(function (r) { return r.json().catch(function () { return { success: false, message: 'Unexpected server response.' }; }); })
-      .catch(function () { return { success: false, message: 'Network error. Please try again.' }; });
-  }
-  function form(obj) { var fd = new FormData(); Object.keys(obj).forEach(function (k) { fd.append(k, obj[k]); }); return fd; }
-  function fail(data, fallback) { alert((data && (data.message || data.error)) || fallback); }
+    if (!rate_limit('comment', 20, 60)) feed_fail('You are commenting very quickly. Wait a moment, then try again.', 429);
+    $postId = post_int('post_id');
+    $raw = $_POST['comment'] ?? '';
+    $comment = is_string($raw) ? feed_clean_text($raw, FEED_COMMENT_MAX + 1) : '';
+    if ($comment === '') feed_fail('Your comment is empty. Write something, then send it.');
+    if (mb_strlen($comment) > FEED_COMMENT_MAX) feed_fail('Your comment is longer than ' . FEED_COMMENT_MAX . ' characters. Shorten it and try again.');
+    $post = feed_get_visible_post($postId, $uid);
+    if (!$post || $post['status'] !== 'published') feed_fail('This post is no longer available, so it cannot take comments.', 404);
 
-  function toggleLike(heart) {
-    if (heart.dataset.busy) return;
-    heart.dataset.busy = '1';
-    var postId = heart.dataset.postid;
-    post(form({ action: 'toggle_like', post_id: postId })).then(function (data) {
-      delete heart.dataset.busy;
-      if (!data || data.success === false) return fail(data, 'Could not update like.');
-      document.querySelectorAll('.like-count[data-postid="' + postId + '"]').forEach(function (c) { c.textContent = data.like_count; });
-      // The same post can be on the page twice (post.php: shared post + "My Posts"): keep both hearts in sync.
-      document.querySelectorAll('.like-heart[data-postid="' + postId + '"]').forEach(function (h) {
-        h.classList.toggle('red', !!data.liked);
-        h.classList.toggle('bi-heart-fill', !!data.liked);
-        h.classList.toggle('bi-heart', !data.liked);
-      });
-    });
-  }
+    db_query('INSERT INTO post_comments (post_id, user_id, comment) VALUES (?, ?, ?)', [$postId, $uid, $comment]);
+    $cid = (int) db()->insert_id;
+    addNotification((int) $post['user_id'], $uid, 'comment', $postId, 'commented on your post');
 
-  function addComment(btn) {
-    var card = btn.closest('.post-card');
-    var postId = card.dataset.postid;
-    var input = card.querySelector('.comment-input');
-    var text = input.value.trim();
-    if (!text) return;
-    btn.disabled = true;
-    post(form({ action: 'add_comment', post_id: postId, comment: text })).then(function (data) {
-      btn.disabled = false;
-      if (!data || !data.success) return fail(data, 'Comment failed.');
-      var box = document.createElement('div'); box.className = 'comment-box';
-      var s = document.createElement('strong'); s.textContent = ((data.comment && data.comment.name) || 'You') + ':';
-      var span = document.createElement('span'); span.textContent = (data.comment && data.comment.text) || text;
-      box.appendChild(s); box.appendChild(document.createTextNode(' ')); box.appendChild(span);
-      var row = card.querySelector('.comment-form-row');
-      row.parentNode.insertBefore(box, row);
-      var cnt = card.querySelector('.comment-count'); if (cnt) cnt.textContent = data.comment_count;
-      input.value = '';
-    });
-  }
+    $me = sf_current_member();
+    feed_ok([
+        'comment_count' => feed_comment_count($postId),
+        'comment' => [
+            'id' => $cid,
+            'name' => $me['name'] ?? 'You',
+            'text' => $comment,
+            'avatar' => $me['avatar'] ?? avatar_url(null),
+            'profile_url' => route('profile', ['id' => $uid]),
+            'time' => 'Just now',
+            'can_delete' => true,
+        ],
+    ], '', route('post', ['id' => $postId]) . '#comments');
+}
 
-  document.addEventListener('click', function (e) {
-    var el;
-    if ((el = e.target.closest('.like-heart'))) { toggleLike(el); return; }
-    if ((el = e.target.closest('.add-comment'))) { e.preventDefault(); addComment(el); return; }
-    if ((el = e.target.closest('.delete-post'))) {
-      e.preventDefault();
-      if (!confirm('Are you sure you want to delete this post?')) return;
-      var postId = el.dataset.postid;
-      post(form({ action: 'delete_post', post_id: postId })).then(function (data) {
-        if (!data || !data.success) return fail(data, 'Delete failed.');
-        document.querySelectorAll('.post-card[data-postid="' + postId + '"]').forEach(function (c) { c.remove(); });
-      });
-      return;
+/** Delete a comment: allowed for the comment's author and for the post's owner. */
+function feed_action_delete_comment(int $uid): void
+{
+    if (!rate_limit('delete_comment', 30, 60)) feed_fail('You are deleting very quickly. Wait a moment, then try again.', 429);
+    $cid = post_int('comment_id');
+    $row = db_one(
+        'SELECT c.id, c.post_id, c.user_id, p.user_id AS post_owner
+           FROM post_comments c JOIN posts p ON p.id = c.post_id WHERE c.id = ?',
+        [$cid]
+    );
+    if (!$row || ((int) $row['user_id'] !== $uid && (int) $row['post_owner'] !== $uid)) {
+        feed_fail('This comment was already deleted, or you cannot delete it.', 404);
     }
-    if ((el = e.target.closest('.share-post'))) {
-      e.preventDefault();
-      var url = new URL('post.php', window.location.href); url.search = '?post=' + encodeURIComponent(el.dataset.postid);
-      if (navigator.share) { navigator.share({ title: 'Check this post', url: url.href }).catch(function () {}); }
-      else if (navigator.clipboard) { navigator.clipboard.writeText(url.href).then(function () { alert('Link copied to clipboard'); }); }
-      else { prompt('Copy this link:', url.href); }
+    db_query('DELETE FROM post_comments WHERE id = ?', [$cid]);
+    $postId = (int) $row['post_id'];
+    // The commenter's notification goes when their last comment on the post goes.
+    if ((int) $row['user_id'] !== (int) $row['post_owner']
+        && !db_one('SELECT 1 AS x FROM post_comments WHERE post_id = ? AND user_id = ? LIMIT 1', [$postId, (int) $row['user_id']])) {
+        removeNotification((int) $row['post_owner'], (int) $row['user_id'], 'comment', $postId);
     }
-  });
-  document.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && e.target.classList && e.target.classList.contains('comment-input')) {
-      e.preventDefault();
-      var btn = e.target.closest('.post-card').querySelector('.add-comment'); if (btn) addComment(btn);
-    } else if ((e.key === 'Enter' || e.key === ' ') && e.target.classList && e.target.classList.contains('like-heart')) {
-      e.preventDefault(); toggleLike(e.target);
+    feed_ok(['post_id' => $postId, 'comment_count' => feed_comment_count($postId)], 'Comment deleted', route('post', ['id' => $postId]) . '#comments');
+}
+
+/** Follow someone from the suggestions panel (follow only; unfollow lives on profiles and search). */
+function feed_action_follow(int $uid): void
+{
+    if (!rate_limit('follow_toggle', 60, 60)) feed_fail('You are following people very quickly. Wait a moment, then try again.', 429);
+    $target = post_int('user_id');
+    if ($target <= 0 || $target === $uid) feed_fail('You cannot follow this account.');
+    $row = db_one('SELECT id, first_name FROM users u WHERE u.id = ? AND u.status NOT IN ' . FEED_HIDDEN_STATUS_SQL, [$target]);
+    if (!$row) feed_fail('This member is no longer available.', 404);
+    $stmt = db_query(
+        'INSERT INTO followers (follower_id, following_id)
+         SELECT ?, ? FROM DUAL
+          WHERE NOT EXISTS (SELECT 1 FROM followers WHERE follower_id = ? AND following_id = ?)',
+        [$uid, $target, $uid, $target]
+    );
+    if ($stmt instanceof mysqli_stmt && $stmt->affected_rows > 0) {
+        addNotification($target, $uid, 'follow', null, 'started following you');
     }
-  });
-})();
-</script>
-HTML;
+    feed_ok(['status' => 'followed'], 'Followed ' . $row['first_name']);
 }

@@ -1,6 +1,6 @@
 <?php
-// help.php — Help centre / FAQ. Every answer describes how the app really behaves (see setting.php,
-// post.php, includes/feed_lib.php, forget.php, register.php, login.php, messages.php, admin_*.php).
+// help.php — Help centre / FAQ. Every answer describes how the app really behaves (see user/settings.php,
+// user/post.php, includes/feed_lib.php, auth/forgot-password.php, auth/register.php, auth/login.php, user/messages.php, admin/).
 require_once __DIR__ . '/includes/app.php';
 require_once __DIR__ . '/includes/public_layout.php';
 
@@ -24,7 +24,7 @@ $groups = [
 ];
 
 public_header(
-    'Help Centre',
+    'Help centre',
     'help',
     'Answers to common questions about using ' . $siteName . ': accounts, password resets, posts and uploads, privacy, messages and deleting your account.'
 );
@@ -32,21 +32,22 @@ public_header(
 
 <section class="pub-page-head">
     <div class="container pub-container">
-        <h1>Help Centre</h1>
+        <h1>Help centre</h1>
         <p class="pub-lead">
             How to use <?= e($siteName) ?>, step by step. If your question is not answered here, use the
-            <a href="contact.php">contact page</a>.
+            <a href="<?= e(route('contact')) ?>">contact page</a>.
         </p>
-        <div class="row">
-            <div class="col-lg-8">
-                <form class="pub-form mt-4" role="search" id="help-search-form" hidden>
-                    <label class="form-label" for="help-search">Search the help articles</label>
-                    <input type="search" class="form-control" id="help-search" autocomplete="off"
+        <form class="pub-helpsearch" role="search" id="help-search-form" hidden>
+            <div class="sf-field">
+                <label class="sf-label" for="help-search">Search the help articles</label>
+                <div class="sf-inputgroup">
+                    <i class="bi bi-search" aria-hidden="true"></i>
+                    <input type="search" class="sf-input" id="help-search" autocomplete="off"
                            placeholder="For example: password, upload, private" aria-describedby="help-search-status">
-                    <p class="form-text mb-0" id="help-search-status" aria-live="polite"></p>
-                </form>
+                </div>
+                <p class="sf-help" id="help-search-status" aria-live="polite"></p>
             </div>
-        </div>
+        </form>
     </div>
 </section>
 
@@ -68,7 +69,7 @@ public_header(
                 <i class="bi bi-search" aria-hidden="true"></i>
                 <div>
                     <p>No help articles match your search. Try a shorter word, or
-                        <a href="contact.php">ask on the contact page</a>.</p>
+                        <a href="<?= e(route('contact')) ?>">ask on the contact page</a>.</p>
                 </div>
             </div>
 
@@ -83,7 +84,7 @@ public_header(
                                 <?= e($siteName) ?> is a small social network and an open-source student project
                                 <?php if (SITE_OWNER !== ''): ?>built by <?= e(SITE_OWNER) ?><?php endif; ?>.
                                 It is not a company and it is not connected to any other social network.
-                                <a href="about.php">Read more about the project</a>.
+                                <a href="<?= e(route('about')) ?>">Read more about the project</a>.
                             </p>
                         </div>
                     </details>
@@ -95,7 +96,7 @@ public_header(
                         <summary>How do I create an account?</summary>
                         <div>
                             <ol>
-                                <li>Open <a href="register.php">Sign up</a>.</li>
+                                <li>Open <a href="<?= e(route('register')) ?>">Sign up</a>.</li>
                                 <li>Enter your first and last name, your phone number with its country code, your email address and a password.</li>
                                 <li>Submit the form. You are then sent to the login page, where you log in with your email and password.</li>
                             </ol>
@@ -133,7 +134,7 @@ public_header(
                         <summary>How do I log in?</summary>
                         <div>
                             <p>
-                                Open <a href="login.php">Log in</a> and enter the email address and password you
+                                Open <a href="<?= e(route('login')) ?>">Log in</a> and enter the email address and password you
                                 signed up with. The <strong>Admin</strong> tab on that page is only for site
                                 administrators; members always use the normal login form.
                             </p>
@@ -162,7 +163,7 @@ public_header(
                             </p>
                             <p>
                                 If the site cannot send email at that moment, the page tells you. In that case,
-                                please <a href="contact.php">contact us</a>.
+                                please <a href="<?= e(route('contact')) ?>">contact us</a>.
                             </p>
                         </div>
                     </details>
@@ -193,7 +194,7 @@ public_header(
                             <p>
                                 Site admins can suspend or block accounts that break the rules. A suspended or
                                 blocked account cannot log in, and anyone already logged in is signed out. If you
-                                think this is a mistake, please <a href="contact.php">contact us</a>.
+                                think this is a mistake, please <a href="<?= e(route('contact')) ?>">contact us</a>.
                             </p>
                         </div>
                     </details>
@@ -428,7 +429,7 @@ public_header(
                                 Emails from <?= e($siteName) ?> only contain a 6-digit code that you requested
                                 yourself. <?= e($siteName) ?> will never ask for the password of another website,
                                 such as your email account. If you get a message like that, ignore it and
-                                <a href="contact.php">let us know</a>.
+                                <a href="<?= e(route('contact')) ?>">let us know</a>.
                             </p>
                         </div>
                     </details>
@@ -437,7 +438,7 @@ public_header(
                         <div>
                             <p>
                                 Passwords are stored as bcrypt hashes, pages are served over HTTPS and your
-                                data is never sold. The <a href="privacy.php">Privacy Policy</a> explains exactly
+                                data is never sold. The <a href="<?= e(route('privacy')) ?>">privacy policy</a> explains exactly
                                 what is stored and why.
                             </p>
                         </div>
@@ -456,7 +457,7 @@ public_header(
                                 <li>Log in and open <strong>Settings</strong>.</li>
                                 <li>Scroll to <strong>Danger Zone</strong>.</li>
                                 <li>Enter your password to confirm<?php if ($googleOn): ?> (if you signed up with Google and never set a password, type <code>DELETE</code> instead)<?php endif; ?>.</li>
-                                <li>Choose <strong>Delete Account</strong> and confirm.</li>
+                                <li>Choose <strong>Delete account</strong> and confirm.</li>
                             </ol>
                             <p>
                                 This permanently removes your profile and photo, your posts and their files,
@@ -565,7 +566,7 @@ public_header(
             <hr>
             <h2 id="still-stuck">Still need help?</h2>
             <p>
-                Use the <a href="contact.php">contact page</a> to report a problem or ask a question. If you are
+                Use the <a href="<?= e(route('contact')) ?>">contact page</a> to report a problem or ask a question. If you are
                 logged in, you can also send feedback from the <strong>Feedback</strong> page in the side menu.
                 <?php if (SITE_REPO_URL !== ''): ?>
                     Bugs can also be reported on <a href="<?= e(SITE_REPO_URL) ?>" rel="noopener" target="_blank">GitHub</a>.
@@ -575,6 +576,6 @@ public_header(
     </div>
 </div>
 
-<script src="assets/js/help.js" defer></script>
+<script src="<?= e(asset('js/help.js')) ?>" defer></script>
 
 <?php public_footer(); ?>

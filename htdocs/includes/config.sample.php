@@ -32,7 +32,7 @@ define('SMTP_FROM', '');                    // usually same as SMTP_USER
 define('SMTP_FROM_NAME', 'SocialFlow');
 
 // --- Google OAuth (optional; leave blank to hide/disable Google login) ---
-// Authorized redirect URI in Google Cloud Console must be exactly BASE_URL . '/google_callback.php'
+// Authorized redirect URI in Google Cloud Console must be exactly BASE_URL . '/auth/google-callback.php'
 define('GOOGLE_CLIENT_ID', '');
 define('GOOGLE_CLIENT_SECRET', '');
 

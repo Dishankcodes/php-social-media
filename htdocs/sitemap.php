@@ -25,8 +25,8 @@ $pages = [
     'contact.php'  => ['monthly', '0.6'],
     'privacy.php'  => ['yearly', '0.5'],
     'terms.php'    => ['yearly', '0.5'],
-    'register.php' => ['yearly', '0.6'],
-    'login.php'    => ['yearly', '0.4'],
+    'auth/register.php' => ['yearly', '0.6'],
+    'auth/login.php' => ['yearly', '0.4'],
 ];
 
 header('Content-Type: application/xml; charset=utf-8');
